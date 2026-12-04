@@ -395,6 +395,22 @@ impl<'a> Backend<'a> {
                         Op::Call { name } => {
                             let tgt = self.dst_by_name(name) as u32;
                             self.push_instruction(Call { tgt });
+
+                            // Unlike a return, a call comes back and continues with whatever
+                            // follows the call node. That's not what we're going to emit next
+                            // however, so without this we'd fall through into unrelated code.
+                            if let Some(next) = ir.next {
+                                let offset = self.node_offsets[next];
+                                if offset == usize::MAX {
+                                    // Not serialized yet? Then we can simply continue with it.
+                                    current = next;
+                                    continue;
+                                }
+                                self.push_instruction(MovImm {
+                                    dst: Register::ProgramCounter,
+                                    imm: offset as u32,
+                                });
+                            }
                         }
                         Op::Return => {
                             self.push_instruction(Return);
@@ -718,5 +734,97 @@ impl<'a> LivenessAnalysis<'a> {
 
         intervals.sort_by_key(|i| i.start);
         intervals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compiler::Compiler;
+    use crate::runtime::{Highlight, Runtime};
+
+    /// Compiles `src`, runs its `test` function on `line` and returns
+    /// the non-empty highlighted spans as (text, highlight kind) pairs.
+    fn highlight(src: &str, line: &str) -> Vec<(String, String)> {
+        let mut compiler = Compiler::new();
+        compiler.parse("test.lsh", src).unwrap();
+        let assembly = compiler.assemble().unwrap();
+
+        let entrypoint = assembly.entrypoints.iter().find(|ep| ep.name == "test").unwrap();
+        let charsets: Vec<_> = assembly.charsets.iter().map(|cs| cs.serialize()).collect();
+        let strings: Vec<&str> = assembly.strings.iter().map(String::as_str).collect();
+        let mut runtime =
+            Runtime::new(&assembly.instructions, &strings, &charsets, entrypoint.address as u32);
+
+        let mut highlights: Vec<Highlight<u32>> = Vec::new();
+        runtime.parse_next_line(line.as_bytes(), &mut highlights);
+
+        highlights
+            .windows(2)
+            .filter(|w| w[0].start < w[1].start)
+            .map(|w| {
+                let kind = assembly.highlight_kinds.iter().find(|hk| hk.value == w[0].kind);
+                (line[w[0].start..w[1].start].to_string(), kind.unwrap().identifier.clone())
+            })
+            .collect()
+    }
+
+    // If a call node is reached a second time after it was already serialized, the backend
+    // emits the call inline instead of jumping to it. It used to forget that the code after
+    // the call must then continue where the original call node continues, and so execution
+    // fell through into whatever code happened to be emitted next.
+    //
+    // Here, `name()` is called from an `else` branch, which is reached via two different paths
+    // of the preceding regex (no whitespace, or whitespace that isn't followed by "int").
+    #[test]
+    fn test_inlined_call_continues_after_the_call() {
+        let src = r#"
+            #[display_name = "Test"]
+            #[path = "**/*.test"]
+            pub fn test() {
+                until /$/ {
+                    yield other;
+
+                    if /new\>/ {
+                        yield keyword.other;
+                        if /\s+int\>/ {
+                            yield storage.type;
+                        } else {
+                            name();
+                        }
+                    } else if /(\w+)\s*\(/ {
+                        yield $1 as method;
+                    } else if /\w+/ {
+                    }
+
+                    yield other;
+                }
+            }
+
+            fn name() {
+                if /\s+(\w+)/ {
+                    yield $1 as variable;
+                }
+            }
+        "#;
+
+        let spans = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(text, kind)| (text.to_string(), kind.to_string())).collect()
+        };
+
+        assert_eq!(
+            highlight(src, "new Person(1); foo(2);"),
+            spans(&[
+                ("new ", "keyword.other"),
+                ("Person", "variable"),
+                ("(1); ", "other"),
+                ("foo", "method"),
+                ("(2);", "other"),
+            ])
+        );
+        assert_eq!(
+            highlight(src, "new int[1];"),
+            spans(&[("new", "keyword.other"), (" int", "storage.type"), ("[1];", "other")])
+        );
+        assert_eq!(highlight(src, "new();"), spans(&[("new", "keyword.other"), ("();", "other")]));
     }
 }
