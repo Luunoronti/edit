@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use edit::arena::scratch_arena;
 use edit::collections::BVec;
-use edit::framebuffer::IndexedColor;
+use edit::framebuffer::{Attributes, IndexedColor};
+use edit::fuzzy::score_fuzzy;
 use edit::helpers::*;
 use edit::input::{kbmod, vk};
 use edit::tui::*;
@@ -264,6 +265,177 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
         state.file_picker_overwrite_warning = Default::default();
         state.file_picker_autocomplete = Default::default();
     }
+}
+
+/// Like "Go to File", but it lists all files in the folder the editor was started for.
+/// Picking one that's already open switches to it and otherwise it gets opened.
+pub fn draw_go_to_folder_file(ctx: &mut Context, state: &mut State) {
+    if state.folder_files.is_none() {
+        folder_files_refresh(state);
+    }
+
+    let width = (ctx.size().width - 20).max(10);
+    let height = (ctx.size().height - 10).max(10);
+    let mut activated = None;
+    let mut done = false;
+
+    ctx.modal_begin("go-to-folder-file", loc(LocId::ViewGoToFolderFile));
+    ctx.attr_intrinsic_size(Size { width, height });
+    {
+        let focus_list;
+
+        ctx.table_begin("search");
+        ctx.table_set_columns(&[0, COORD_TYPE_SAFE_MAX]);
+        ctx.table_set_cell_gap(Size { width: 1, height: 0 });
+        ctx.attr_padding(Rect::two(1, 1));
+        ctx.inherit_focus();
+        {
+            ctx.table_next_row();
+
+            ctx.label("dir-label", loc(LocId::SaveAsDialogPathLabel));
+            ctx.label("dir", state.workspace_dir.as_str());
+            ctx.attr_overflow(Overflow::TruncateMiddle);
+
+            ctx.table_next_row();
+            ctx.inherit_focus();
+
+            ctx.label("needle-label", loc(LocId::SearchNeedleLabel));
+
+            if ctx.editline("needle", &mut state.folder_files_needle) {
+                folder_files_update_results(state);
+            }
+            ctx.inherit_focus();
+
+            // Down moves from the search field into the list.
+            focus_list = ctx.is_focused() && ctx.consume_shortcut(vk::DOWN);
+
+            // Enter picks the best match.
+            if ctx.is_focused() && ctx.consume_shortcut(vk::RETURN) {
+                activated = state.folder_files_results.first().copied();
+            }
+        }
+        ctx.table_end();
+
+        ctx.scrollarea_begin(
+            "scrollarea",
+            Size {
+                width: 0,
+                // Same as in the file picker: -3 for the 2 rows above and their padding.
+                height: height - 3,
+            },
+        );
+        ctx.attr_background_rgba(ctx.indexed_alpha(IndexedColor::Black, 1, 4));
+        {
+            ctx.list_begin("files");
+            ctx.inherit_focus();
+
+            let files = state.folder_files.as_deref().unwrap_or_default();
+
+            for (i, &idx) in state.folder_files_results.iter().enumerate() {
+                let file = &files[idx];
+
+                ctx.styled_list_item_begin();
+                ctx.attr_overflow(Overflow::TruncateTail);
+                ctx.styled_label_add_text(if file.dirty { "* " } else { "  " });
+                if file.open {
+                    ctx.styled_label_set_attributes(Attributes::Bold);
+                }
+                ctx.styled_label_add_text(file.name.as_str());
+
+                if ctx.styled_list_item_end(false) == ListSelection::Activated {
+                    activated = Some(idx);
+                }
+                if i == 0 && focus_list {
+                    ctx.list_item_steal_focus();
+                }
+            }
+
+            ctx.list_end();
+        }
+        ctx.scrollarea_end();
+    }
+    if ctx.modal_end() {
+        done = true;
+    }
+
+    if let Some(idx) = activated
+        && let Some(file) = state.folder_files.as_ref().and_then(|files| files.get(idx))
+    {
+        let path = state.workspace_dir.as_path().join(file.name.as_path());
+        // If the file is already open, this switches to it.
+        match state.documents.add_file_path(&path) {
+            Ok(..) => done = true,
+            Err(err) => error_log_add(ctx, state, err),
+        }
+    }
+
+    if done {
+        state.wants_folder_files = false;
+        state.folder_files = None;
+        state.folder_files_needle.clear();
+        state.folder_files_results.clear();
+        ctx.needs_rerender();
+    }
+}
+
+fn folder_files_refresh(state: &mut State) {
+    let dir = state.workspace_dir.as_path();
+    let mut files = Vec::new();
+
+    if let Ok(iter) = fs::read_dir(dir) {
+        for entry in iter.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let is_dir = metadata.is_dir()
+                || (metadata.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            if is_dir {
+                continue;
+            }
+
+            let path = entry.path();
+            let doc = state.documents.iter().find(|doc| doc.path.as_deref() == Some(&path));
+
+            files.push(FolderFile {
+                name: DisplayablePathBuf::from(entry.file_name()),
+                open: doc.is_some(),
+                dirty: doc.is_some_and(|doc| doc.buffer.borrow().is_dirty()),
+            });
+        }
+    }
+
+    files.sort_unstable_by(|a, b| icu::compare_strings(a.name.as_bytes(), b.name.as_bytes()));
+
+    state.folder_files = Some(files);
+    folder_files_update_results(state);
+}
+
+fn folder_files_update_results(state: &mut State) {
+    let files = state.folder_files.as_deref().unwrap_or_default();
+    let needle = state.folder_files_needle.trim_ascii();
+
+    state.folder_files_results.clear();
+
+    if needle.is_empty() {
+        state.folder_files_results.extend(0..files.len());
+        return;
+    }
+
+    let scratch = scratch_arena(None);
+    let mut matches = BVec::empty();
+
+    for (idx, file) in files.iter().enumerate() {
+        let local_scratch = scratch_arena(Some(&scratch));
+        let (score, _) = score_fuzzy(&local_scratch, file.name.as_str(), needle, true);
+
+        if score > 0 {
+            matches.push(&*scratch, (score, idx));
+        }
+    }
+
+    // A stable sort keeps equally good matches in alphabetical order.
+    matches.sort_by_key(|m| std::cmp::Reverse(m.0));
+    state.folder_files_results.extend(matches.iter().map(|&(_, idx)| idx));
 }
 
 // Returns Some(path) if the path refers to a file.

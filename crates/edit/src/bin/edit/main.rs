@@ -303,6 +303,16 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
         dir = Some(parent.to_path_buf());
     }
 
+    // "Go to File in Folder" lists the folder of the first file, or the given folder,
+    // or otherwise the working directory.
+    let workspace_dir = paths
+        .first()
+        .and_then(|(p, _)| p.parent())
+        .map(|p| p.to_path_buf())
+        .or_else(|| dir.clone())
+        .unwrap_or_else(|| cwd.clone());
+    state.workspace_dir = DisplayablePathBuf::from_path(workspace_dir);
+
     state.file_picker_pending_dir = DisplayablePathBuf::from_path(dir.unwrap_or(cwd));
     Ok(false)
 }
@@ -369,6 +379,9 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     if state.wants_go_to_file {
         draw_go_to_file(ctx, state);
     }
+    if state.wants_folder_files {
+        draw_go_to_folder_file(ctx, state);
+    }
     if state.wants_about {
         draw_dialog_about(ctx, state);
     }
@@ -394,6 +407,8 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
             state.wants_close = true;
         } else if key == kbmod::CTRL | vk::P {
             state.wants_go_to_file = true;
+        } else if key == kbmod::CTRL | vk::E {
+            state.wants_folder_files = true;
         } else if key == kbmod::CTRL | vk::Q {
             state.wants_exit = true;
         } else if key == kbmod::CTRL | vk::G {

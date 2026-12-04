@@ -142,6 +142,10 @@ impl DocumentManager {
         self.list.last_mut()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &Document> {
+        self.list.iter()
+    }
+
     pub fn update_active<F: FnMut(&Document) -> bool>(&mut self, mut func: F) -> bool {
         let Some(idx) = self.list.iter().rposition(&mut func) else {
             return false;

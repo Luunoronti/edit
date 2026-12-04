@@ -1006,6 +1006,10 @@ vi = "Ngắt dòng tự động"
 zh-hans = "自动换行"
 zh-hant = "自動換行"
 
+[ViewGoToFolderFile]
+en = "Go to File in Folder…"
+pl = "Przejdź do pliku w folderze…"
+
 [ViewVirtualSpace]
 en = "Virtual Space"
 pl = "Wirtualna przestrzeń"

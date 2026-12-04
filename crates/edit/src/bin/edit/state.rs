@@ -130,6 +130,15 @@ pub struct OscTitleFileStatus {
     pub dirty: bool,
 }
 
+/// An entry in the "Go to File in Folder" dialog.
+pub struct FolderFile {
+    pub name: DisplayablePathBuf,
+    /// Whether the file is currently open as a document.
+    pub open: bool,
+    /// Whether that document has unsaved changes.
+    pub dirty: bool,
+}
+
 pub struct State {
     pub menubar_color_bg: StraightRgba,
     pub menubar_color_fg: StraightRgba,
@@ -166,6 +175,15 @@ pub struct State {
     pub wants_statusbar_focus: bool,
     pub wants_indentation_picker: bool,
     pub wants_go_to_file: bool,
+    // The folder the editor was started for: That of the first file given on the
+    // command line, or otherwise the working directory. Unlike `file_picker_pending_dir`
+    // it doesn't change as the user navigates around in the file picker.
+    pub workspace_dir: DisplayablePathBuf,
+    pub wants_folder_files: bool,
+    pub folder_files: Option<Vec<FolderFile>>, // The files in `workspace_dir`, sorted by name.
+    pub folder_files_needle: String,
+    pub folder_files_results: Vec<usize>, // Indices into `folder_files` matching the needle.
+
     pub wants_about: bool,
     pub wants_close: bool,
     pub wants_exit: bool,
@@ -216,6 +234,12 @@ impl State {
             wants_encoding_change: StateEncodingChange::None,
             wants_indentation_picker: false,
             wants_go_to_file: false,
+            workspace_dir: Default::default(),
+            wants_folder_files: false,
+            folder_files: None,
+            folder_files_needle: Default::default(),
+            folder_files_results: Vec::new(),
+
             wants_about: false,
             wants_close: false,
             wants_exit: false,

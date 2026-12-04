@@ -134,6 +134,9 @@ fn draw_menu_view(ctx: &mut Context, state: &mut State) {
         if ctx.menubar_menu_button(loc(LocId::ViewGoToFile), 'F', kbmod::CTRL | vk::P) {
             state.wants_go_to_file = true;
         }
+        if ctx.menubar_menu_button(loc(LocId::ViewGoToFolderFile), 'D', kbmod::CTRL | vk::E) {
+            state.wants_folder_files = true;
+        }
         if ctx.menubar_menu_button(loc(LocId::FileGoto), 'G', kbmod::CTRL | vk::G) {
             state.wants_goto = true;
         }
