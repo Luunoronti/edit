@@ -153,6 +153,8 @@ struct TextHistoryEntry {
     added: Vec<u8>,
     /// [`TextBuffer::cursor`] position before the change was made.
     cursor_before: Point,
+    /// [`TextBuffer::cursor_virtual_columns`] before the change was made.
+    cursor_virtual_columns_before: CoordType,
     /// [`TextBuffer::selection`] before the change was made.
     selection_before: Option<TextBufferSelection>,
     /// Logical line count before the change was made.
@@ -228,6 +230,8 @@ struct ActiveEditLineInfo {
 struct ActiveEditGroupInfo {
     /// [`TextBuffer::cursor`] position before the change was made.
     cursor_before: Point,
+    /// [`TextBuffer::cursor_virtual_columns`] before the change was made.
+    cursor_virtual_columns_before: CoordType,
     /// [`TextBuffer::selection`] before the change was made.
     selection_before: Option<TextBufferSelection>,
     /// Logical line count before the group began.
@@ -283,6 +287,11 @@ pub struct TextBuffer {
 
     stats: TextBufferStatistics,
     cursor: Cursor,
+    // With "virtual space" the caret may sit beyond the end of a line. `cursor` always
+    // remains a valid position in the buffer (= the end of that line), and this is the
+    // number of columns the caret is drawn to the right of it.
+    // Reset whenever the cursor moves or the contents change.
+    cursor_virtual_columns: CoordType,
     // When scrolling significant amounts of text away from the cursor,
     // rendering will naturally slow down proportionally to the distance.
     // To avoid this, we cache the cursor position for rendering.
@@ -298,6 +307,7 @@ pub struct TextBuffer {
     margin_enabled: bool,
     word_wrap_column: CoordType,
     word_wrap_enabled: bool,
+    virtual_space_enabled: bool,
     tab_size: CoordType,
     indent_with_tabs: bool,
     line_highlight_enabled: bool,
@@ -338,6 +348,7 @@ impl TextBuffer {
 
             stats: TextBufferStatistics { logical_lines: 1, visual_lines: 1 },
             cursor: Default::default(),
+            cursor_virtual_columns: 0,
             cursor_for_rendering: None,
             selection: None,
             selection_generation: 0,
@@ -349,6 +360,7 @@ impl TextBuffer {
             margin_enabled: false,
             word_wrap_column: 0,
             word_wrap_enabled: false,
+            virtual_space_enabled: false,
             tab_size: 4,
             indent_with_tabs: false,
             line_highlight_enabled: false,
@@ -541,7 +553,69 @@ impl TextBuffer {
         if self.word_wrap_enabled != enabled {
             self.word_wrap_enabled = enabled;
             self.width = 0; // Force a reflow.
+            self.cursor_virtual_columns = 0;
             self.make_cursor_visible();
+        }
+    }
+
+    /// Is virtual space enabled?
+    ///
+    /// With virtual space the caret can be placed beyond the end of a line,
+    /// so that it keeps its column when moving up and down across shorter lines.
+    pub fn is_virtual_space_enabled(&self) -> bool {
+        self.virtual_space_enabled
+    }
+
+    /// Enable or disable virtual space.
+    ///
+    /// NOTE: Virtual space has no effect while word-wrap is enabled.
+    pub fn set_virtual_space(&mut self, enabled: bool) {
+        self.virtual_space_enabled = enabled;
+        if !enabled {
+            self.cursor_virtual_columns = 0;
+        }
+    }
+
+    /// The number of columns the caret is positioned beyond the end of the line.
+    /// Always 0 unless virtual space is enabled.
+    pub fn cursor_virtual_columns(&self) -> CoordType {
+        self.cursor_virtual_columns
+    }
+
+    /// Gets the visual position of the caret, that is, [`TextBuffer::cursor_visual_pos()`]
+    /// plus the columns it's positioned beyond the end of the line in virtual space.
+    pub fn cursor_caret_pos(&self) -> Point {
+        Point {
+            x: self.cursor.visual_pos.x + self.cursor_virtual_columns,
+            y: self.cursor.visual_pos.y,
+        }
+    }
+
+    /// Moves the caret to the given visual `column` on the current line, if that is in
+    /// virtual space, which means: beyond the end of the line. Otherwise, the caret snaps
+    /// back to the actual cursor position. Returns `true` if the caret is in virtual space.
+    ///
+    /// The text buffer resets the caret whenever the cursor moves, so call this after moving it.
+    pub fn cursor_set_virtual_column(&mut self, column: CoordType) -> bool {
+        let columns = column.saturating_sub(self.cursor.visual_pos.x);
+        self.cursor_virtual_columns = if columns > 0
+            && self.virtual_space_enabled
+            && !self.word_wrap_enabled
+            && self.cursor_is_at_line_end()
+        {
+            columns
+        } else {
+            0
+        };
+        self.cursor_virtual_columns > 0
+    }
+
+    fn cursor_is_at_line_end(&self) -> bool {
+        let off = self.cursor.offset;
+        match self.read_forward(off).first() {
+            None | Some(b'\n') => true,
+            Some(b'\r') => self.read_forward(off + 1).first() == Some(&b'\n'),
+            _ => false,
         }
     }
 
@@ -632,6 +706,7 @@ impl TextBuffer {
     }
 
     fn recalc_after_content_changed(&mut self) {
+        self.cursor_virtual_columns = 0;
         self.reflow_internal(false);
     }
 
@@ -697,6 +772,7 @@ impl TextBuffer {
         self.redo_stack.clear();
         self.undo_barrier();
         self.cursor = Default::default();
+        self.cursor_virtual_columns = 0;
         self.newline_normalization = None;
         self.set_selection(None);
         self.mark_as_clean();
@@ -1820,6 +1896,7 @@ impl TextBuffer {
         debug_assert!(cursor.visual_pos.y >= 0);
         debug_assert!(cursor.visual_pos.y <= self.stats.visual_lines);
         self.cursor = cursor;
+        self.cursor_virtual_columns = 0;
     }
 
     /// Extracts a rectangular region of the text buffer and writes it to the framebuffer.
@@ -2096,7 +2173,7 @@ impl TextBuffer {
         }
 
         if focused {
-            let mut x = self.cursor.visual_pos.x;
+            let mut x = self.cursor.visual_pos.x + self.cursor_virtual_columns;
             let mut y = self.cursor.visual_pos.y;
 
             if self.word_wrap_column > 0 && x >= self.word_wrap_column {
@@ -2320,6 +2397,8 @@ impl TextBuffer {
 
         let pos = self.cursor_logical_pos();
         let at = if clipboard.is_line_copy() {
+            // Whole lines are inserted above the current one, no matter where the caret is.
+            self.cursor_virtual_columns = 0;
             self.goto_line_start(self.cursor, pos.y)
         } else {
             self.cursor
@@ -2347,6 +2426,18 @@ impl TextBuffer {
     fn write(&mut self, text: &[u8], at: Cursor, raw: bool) {
         let mut edit_begun = false;
 
+        // If the caret is in virtual space, the gap between the end of the line and the caret
+        // gets filled with spaces first, so that the text ends up where the caret is.
+        // This must be read now, because beginning an edit resets it.
+        // Writing a newline doesn't need that: It would only leave trailing whitespace behind.
+        let virtual_columns = if at.offset == self.cursor.offset
+            && !matches!(text.first(), None | Some(b'\r' | b'\n'))
+        {
+            self.cursor_virtual_columns
+        } else {
+            0
+        };
+
         // If we have an active selection, writing an empty `text`
         // will still delete the selection. As such, we check this first.
         if let Some((beg, end)) = self.selection_range_internal(false) {
@@ -2368,6 +2459,8 @@ impl TextBuffer {
 
         if !edit_begun {
             self.edit_begin(HistoryType::Write, at);
+            // (If there was a selection, it got replaced and the caret is where it started.)
+            self.edit_write_spaces(virtual_columns);
         }
 
         let mut offset = 0;
@@ -2508,6 +2601,26 @@ impl TextBuffer {
     /// Deletes characters from the buffer based on a delta from the cursor.
     pub fn delete(&mut self, granularity: CursorMovement, delta: CoordType) {
         if delta == 0 {
+            return;
+        }
+
+        // Deleting forward while the caret is in virtual space pulls up whatever follows
+        // to the caret. To do so we fill the gap with spaces first.
+        if delta > 0
+            && self.cursor_virtual_columns > 0
+            && self.selection_range_internal(false).is_none()
+        {
+            if self.cursor.offset >= self.text_length() {
+                // Nothing to delete.
+                return;
+            }
+
+            let columns = self.cursor_virtual_columns;
+            self.edit_begin(HistoryType::Other, self.cursor);
+            self.edit_write_spaces(columns);
+            let end = self.cursor_move_delta_internal(self.cursor, granularity, delta);
+            self.edit_delete(end);
+            self.edit_end();
             return;
         }
 
@@ -2851,6 +2964,7 @@ impl TextBuffer {
         self.undo_barrier();
         self.active_edit_group = Some(ActiveEditGroupInfo {
             cursor_before: self.cursor.logical_pos,
+            cursor_virtual_columns_before: self.cursor_virtual_columns,
             selection_before: self.selection,
             logical_lines_before: self.stats.logical_lines,
             generation_before: self.buffer.generation(),
@@ -2871,6 +2985,7 @@ impl TextBuffer {
         }
 
         let cursor_before = self.cursor;
+        let cursor_virtual_columns_before = self.cursor_virtual_columns;
         self.set_cursor_internal(cursor);
 
         self.redo_stack.clear();
@@ -2891,6 +3006,7 @@ impl TextBuffer {
             // Disjoint changes need separate entries, but inherit the same generation.
             let previous_group = (!coalesces).then_some(ActiveEditGroupInfo {
                 cursor_before: entry.cursor_before,
+                cursor_virtual_columns_before: entry.cursor_virtual_columns_before,
                 selection_before: entry.selection_before,
                 logical_lines_before: entry.logical_lines_before,
                 generation_before: entry.generation_before,
@@ -2904,6 +3020,7 @@ impl TextBuffer {
             self.last_history_type = history_type;
             let mut entry = TextHistoryEntry {
                 cursor_before: cursor_before.logical_pos,
+                cursor_virtual_columns_before,
                 selection_before: self.selection,
                 logical_lines_before: self.stats.logical_lines,
                 generation_before: self.buffer.generation(),
@@ -2916,6 +3033,7 @@ impl TextBuffer {
             // Explicit grouping (e.g. Replace All) takes precedence over implicit typing groups.
             if let Some(info) = self.active_edit_group.as_ref().or(previous_group.as_ref()) {
                 entry.cursor_before = info.cursor_before;
+                entry.cursor_virtual_columns_before = info.cursor_virtual_columns_before;
                 entry.selection_before = info.selection_before;
                 entry.logical_lines_before = info.logical_lines_before;
                 entry.generation_before = info.generation_before;
@@ -2952,6 +3070,16 @@ impl TextBuffer {
         self.cursor = self.cursor_move_to_offset_internal(anchor, self.active_edit_off);
 
         self.stats.logical_lines += self.edit_logical_y() - logical_y_before;
+    }
+
+    /// Writes `count` spaces into the buffer at the current cursor position.
+    fn edit_write_spaces(&mut self, mut count: CoordType) {
+        const SPACES: [u8; 64] = [b' '; 64];
+        while count > 0 {
+            let n = count.min(SPACES.len() as CoordType);
+            self.edit_write(&SPACES[..n as usize]);
+            count -= n;
+        }
     }
 
     /// Deletes the text between the current edit position and `to`, in either direction.
@@ -3245,6 +3373,12 @@ impl TextBuffer {
                     // Can't use `set_cursor_internal` here, because we haven't updated the line stats yet.
                     self.cursor = cursor_before;
 
+                    // Same for the caret, if it was in virtual space.
+                    mem::swap(
+                        &mut self.cursor_virtual_columns,
+                        &mut entry.cursor_virtual_columns_before,
+                    );
+
                     true
                 }
                 HistoryEntry::NewlineFormat(entry) => {
@@ -3272,8 +3406,14 @@ impl TextBuffer {
             return;
         }
 
+        // The recalculation resets the caret, as it would for any other change.
+        let virtual_columns = self.cursor_virtual_columns;
+
         self.highlighter_cache.invalidate_from(damage_start);
         self.recalc_after_content_changed();
+
+        // This validates that the cursor is still at the end of a line, etc.
+        self.cursor_set_virtual_column(self.cursor.visual_pos.x.saturating_add(virtual_columns));
     }
 
     /// For interfacing with ICU.
@@ -4217,5 +4357,182 @@ mod tests {
         .unwrap();
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
+    }
+
+    // The caret may only leave the text at the end of a line, and only if the feature is enabled.
+    #[test]
+    fn test_virtual_space_caret() {
+        for newline in ["\n", "\r\n"] {
+            let mut buf = prep_buffer(format!("abcdef{newline}ab{newline}"));
+
+            // Disabled by default.
+            buf.cursor_move_to_logical(Point { x: 2, y: 1 });
+            assert!(!buf.cursor_set_virtual_column(6));
+            assert_eq!(buf.cursor_caret_pos(), Point { x: 2, y: 1 });
+
+            buf.set_virtual_space(true);
+
+            // At the end of a line the caret can go anywhere to the right of it.
+            assert!(buf.cursor_set_virtual_column(6));
+            assert_eq!(buf.cursor_virtual_columns(), 4);
+            assert_eq!(buf.cursor_caret_pos(), Point { x: 6, y: 1 });
+            assert_eq!(buf.cursor_visual_pos(), Point { x: 2, y: 1 });
+
+            // ...but not to the left of it.
+            assert!(!buf.cursor_set_virtual_column(1));
+            assert_eq!(buf.cursor_caret_pos(), Point { x: 2, y: 1 });
+
+            // Moving the cursor resets the caret.
+            assert!(buf.cursor_set_virtual_column(6));
+            buf.cursor_move_to_logical(Point { x: 2, y: 0 });
+            assert_eq!(buf.cursor_virtual_columns(), 0);
+
+            // In the middle of a line there's no virtual space.
+            assert!(!buf.cursor_set_virtual_column(10));
+            assert_eq!(buf.cursor_caret_pos(), Point { x: 2, y: 0 });
+
+            // The last line has no trailing newline, but an end nonetheless.
+            buf.cursor_move_to_logical(Point { x: 0, y: 2 });
+            assert!(buf.cursor_set_virtual_column(3));
+            assert_eq!(buf.cursor_caret_pos(), Point { x: 3, y: 2 });
+
+            // Word wrap and virtual space are mutually exclusive.
+            buf.set_word_wrap(true);
+            assert_eq!(buf.cursor_virtual_columns(), 0);
+            assert!(!buf.cursor_set_virtual_column(3));
+            buf.set_word_wrap(false);
+
+            // Disabling the feature snaps the caret back.
+            assert!(buf.cursor_set_virtual_column(3));
+            buf.set_virtual_space(false);
+            assert_eq!(buf.cursor_virtual_columns(), 0);
+        }
+    }
+
+    // Writing in virtual space fills the gap with spaces, and all of it is a single undo step.
+    #[test]
+    fn test_virtual_space_write() {
+        let mut buf = prep_buffer("abcdef\nab\nabc");
+        buf.set_virtual_space(true);
+        buf.cursor_move_to_logical(Point { x: 2, y: 1 });
+        assert!(buf.cursor_set_virtual_column(6));
+
+        let before = buffer_state(&buf);
+        buf.write_canon(b"x");
+        assert_eq!(buf.cursor_virtual_columns(), 0);
+        assert_eq!(buf.cursor_logical_pos(), Point { x: 7, y: 1 });
+        buf.write_canon(b"y");
+        assert_round_trip(&mut buf, &before, "abcdef\nab    xy\nabc");
+    }
+
+    // Undoing a write in virtual space puts the caret back where it was, and redo where it ended up.
+    #[test]
+    fn test_virtual_space_undo_redo_caret() {
+        let mut buf = prep_buffer("abcdef\nab\nabc");
+        buf.set_virtual_space(true);
+        buf.cursor_move_to_logical(Point { x: 2, y: 1 });
+        assert!(buf.cursor_set_virtual_column(6));
+
+        buf.write_canon(b"x");
+        buf.write_canon(b"y");
+
+        for _ in 0..2 {
+            buf.undo();
+            assert_eq!(buffer_stored_bytes(&buf), b"abcdef\nab\nabc");
+            assert_eq!(buf.cursor_logical_pos(), Point { x: 2, y: 1 });
+            assert_eq!(buf.cursor_caret_pos(), Point { x: 6, y: 1 });
+
+            buf.redo();
+            assert_eq!(buffer_stored_bytes(&buf), b"abcdef\nab    xy\nabc");
+            assert_eq!(buf.cursor_logical_pos(), Point { x: 8, y: 1 });
+            assert_eq!(buf.cursor_caret_pos(), Point { x: 8, y: 1 });
+        }
+
+        // Same for deleting forward, which pulls up the next line.
+        buf.undo();
+        buf.delete(CursorMovement::Grapheme, 1);
+        assert_eq!(buffer_stored_bytes(&buf), b"abcdef\nab    abc");
+        buf.undo();
+        assert_eq!(buffer_stored_bytes(&buf), b"abcdef\nab\nabc");
+        assert_eq!(buf.cursor_caret_pos(), Point { x: 6, y: 1 });
+    }
+
+    // A tab aligns to the next tab stop, counted from the caret.
+    #[test]
+    fn test_virtual_space_write_tab() {
+        let mut buf = prep_buffer("ab\n");
+        buf.set_virtual_space(true);
+        buf.cursor_move_to_logical(Point { x: 2, y: 0 });
+        assert!(buf.cursor_set_virtual_column(5));
+
+        let before = buffer_state(&buf);
+        buf.write_canon(b"\t");
+        assert_round_trip(&mut buf, &before, "ab      \n");
+    }
+
+    // A newline doesn't care where the caret is: No trailing whitespace is left behind.
+    #[test]
+    fn test_virtual_space_write_newline() {
+        let mut buf = prep_buffer("ab\ncd");
+        buf.set_virtual_space(true);
+        buf.cursor_move_to_logical(Point { x: 2, y: 0 });
+        assert!(buf.cursor_set_virtual_column(8));
+
+        let before = buffer_state(&buf);
+        buf.write_canon(b"\n");
+        assert_eq!(buf.cursor_virtual_columns(), 0);
+        assert_round_trip(&mut buf, &before, "ab\n\ncd");
+    }
+
+    // A selection is replaced as usual, even if its caret end is in virtual space.
+    #[test]
+    fn test_virtual_space_write_selection() {
+        let mut buf = prep_buffer("abcdef\nab\n");
+        buf.set_virtual_space(true);
+        buf.cursor_move_to_logical(Point { x: 4, y: 0 });
+        buf.selection_update_logical(Point { x: 2, y: 1 });
+        assert!(buf.cursor_set_virtual_column(4));
+
+        let before = buffer_state(&buf);
+        buf.write_canon(b"x");
+        assert_round_trip(&mut buf, &before, "abcdx\n");
+    }
+
+    // Deleting forward in virtual space pulls the next line up to the caret.
+    #[test]
+    fn test_virtual_space_delete() {
+        for (newline, granularity) in [
+            ("\n", CursorMovement::Grapheme),
+            ("\r\n", CursorMovement::Grapheme),
+            ("\n", CursorMovement::Word),
+        ] {
+            // Whatever gets deleted must be the same as without virtual space.
+            let mut expected = prep_buffer(format!("ab{newline}cd ef"));
+            expected.cursor_move_to_logical(Point { x: 2, y: 0 });
+            expected.delete(granularity, 1);
+            let mut expected = buffer_stored_bytes(&expected);
+            expected.splice(2..2, *b"   ");
+
+            let mut buf = prep_buffer(format!("ab{newline}cd ef"));
+            buf.set_virtual_space(true);
+            buf.cursor_move_to_logical(Point { x: 2, y: 0 });
+            assert!(buf.cursor_set_virtual_column(5));
+
+            let before = buffer_state(&buf);
+            buf.delete(granularity, 1);
+            assert_eq!(buf.cursor_virtual_columns(), 0);
+            assert_eq!(buf.cursor_logical_pos(), Point { x: 5, y: 0 });
+            assert_round_trip(&mut buf, &before, expected);
+        }
+
+        // At the end of the buffer there's nothing to pull up, so nothing happens.
+        let mut buf = prep_buffer("ab");
+        buf.set_virtual_space(true);
+        buf.cursor_move_to_logical(Point { x: 2, y: 0 });
+        assert!(buf.cursor_set_virtual_column(5));
+        buf.delete(CursorMovement::Grapheme, 1);
+        assert_eq!(buffer_stored_bytes(&buf), b"ab");
+        assert_eq!(buf.cursor_virtual_columns(), 3);
+        assert!(!buf.is_dirty());
     }
 }

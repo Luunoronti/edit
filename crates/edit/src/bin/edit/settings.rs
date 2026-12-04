@@ -11,6 +11,8 @@ use crate::apperr;
 pub struct Settings {
     pub path: PathBuf,
     pub file_associations: Vec<(String, &'static Language)>,
+    /// Whether newly opened documents start with virtual space enabled.
+    pub virtual_space: bool,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -27,7 +29,11 @@ impl Settings {
     }
 
     const fn new() -> Self {
-        Settings { path: PathBuf::new(), file_associations: Vec::new() }
+        Settings {
+            path: PathBuf::new(),
+            file_associations: Vec::new(),
+            virtual_space: false,
+        }
     }
 
     pub fn borrow() -> Ref<'static, Settings> {
@@ -79,6 +85,13 @@ impl Settings {
 
                 self.file_associations.push((key.to_string(), language));
             }
+        }
+
+        if let Some(value) = root.get("editor.virtualSpace") {
+            let Some(enabled) = value.as_bool() else {
+                return Err(apperr::Error::SettingsInvalid("editor.virtualSpace"));
+            };
+            self.virtual_space = enabled;
         }
 
         Ok(())

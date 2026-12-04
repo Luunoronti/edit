@@ -2318,7 +2318,8 @@ impl<'a> Context<'a, '_> {
             if select_rect.contains(self.tui.mouse_down_position) {
                 if self.tui.mouse_is_drag {
                     tb.selection_update_visual(pos);
-                    tc.preferred_column = tb.cursor_visual_pos().x;
+                    tb.cursor_set_virtual_column(pos.x);
+                    tc.preferred_column = tb.cursor_caret_pos().x;
 
                     let height = inner.height();
 
@@ -2386,7 +2387,8 @@ impl<'a> Context<'a, '_> {
                                 } else {
                                     tb.cursor_move_to_visual(pos);
                                 }
-                                tc.preferred_column = tb.cursor_visual_pos().x;
+                                tb.cursor_set_virtual_column(pos.x);
+                                tc.preferred_column = tb.cursor_caret_pos().x;
                                 make_cursor_visible = true;
                             }
                             _ => return false,
@@ -2440,7 +2442,11 @@ impl<'a> Context<'a, '_> {
                     } else {
                         CursorMovement::Grapheme
                     };
-                    if single_line {
+                    if tb.cursor_virtual_columns() > 0 && !tb.has_selection() {
+                        // In virtual space there's nothing to delete yet,
+                        // so backspace only moves the caret back.
+                        Self::textarea_move_caret_left_in_virtual_space(tb, granularity);
+                    } else if single_line {
                         tb.delete(granularity, -1);
                     } else {
                         tb.backspace_with_auto_unindent(granularity);
@@ -2494,6 +2500,8 @@ impl<'a> Context<'a, '_> {
                             y: tb.cursor_visual_pos().y - height,
                         });
                     }
+
+                    tb.cursor_set_virtual_column(tc.preferred_column);
                 }
                 vk::NEXT => {
                     let height = node_prev.inner.height() - 1;
@@ -2519,6 +2527,8 @@ impl<'a> Context<'a, '_> {
                     if tc.preferred_column == CoordType::MAX {
                         tc.preferred_column = tb.cursor_visual_pos().x;
                     }
+
+                    tb.cursor_set_virtual_column(tc.preferred_column);
                 }
                 vk::END => {
                     let logical_before = tb.cursor_logical_pos();
@@ -2615,9 +2625,15 @@ impl<'a> Context<'a, '_> {
                         CursorMovement::Grapheme
                     };
                     if modifiers.contains(kbmod::SHIFT) {
-                        tb.selection_update_delta(granularity, -1);
+                        if tb.cursor_virtual_columns() > 0 {
+                            Self::textarea_move_caret_left_in_virtual_space(tb, granularity);
+                        } else {
+                            tb.selection_update_delta(granularity, -1);
+                        }
                     } else if let Some((beg, _)) = tb.selection_range() {
                         unsafe { tb.set_cursor(beg) };
+                    } else if tb.cursor_virtual_columns() > 0 {
+                        Self::textarea_move_caret_left_in_virtual_space(tb, granularity);
                     } else {
                         tb.cursor_move_delta(granularity, -1);
                     }
@@ -2646,6 +2662,7 @@ impl<'a> Context<'a, '_> {
                             }
 
                             tb.cursor_move_to_visual(Point { x, y });
+                            tb.cursor_set_virtual_column(x);
                         }
                         kbmod::CTRL => {
                             tc.scroll_offset.y -= 1;
@@ -2662,6 +2679,7 @@ impl<'a> Context<'a, '_> {
                                 x: tc.preferred_column,
                                 y: tb.cursor_visual_pos().y - 1,
                             });
+                            tb.cursor_set_virtual_column(tc.preferred_column);
                         }
                         kbmod::ALT => tb.move_selected_lines(MoveLineDirection::Up),
                         kbmod::CTRL_ALT => {
@@ -2680,7 +2698,11 @@ impl<'a> Context<'a, '_> {
                         tb.selection_update_delta(granularity, 1);
                     } else if let Some((_, end)) = tb.selection_range() {
                         unsafe { tb.set_cursor(end) };
-                    } else {
+                    } else if granularity != CursorMovement::Grapheme
+                        || !tb.cursor_set_virtual_column(tb.cursor_caret_pos().x + 1)
+                    {
+                        // The above moves the caret further into virtual space if it's at the
+                        // end of a line. If that's not possible, we end up here as usual.
                         tb.cursor_move_delta(granularity, 1);
                     }
                 }
@@ -2712,6 +2734,8 @@ impl<'a> Context<'a, '_> {
                             // update the `preferred_column` but didn't know yet what it was. Now we know!
                             if x == CoordType::MAX {
                                 tc.preferred_column = tb.cursor_visual_pos().x;
+                            } else {
+                                tb.cursor_set_virtual_column(x);
                             }
                         }
                         kbmod::CTRL => {
@@ -2733,6 +2757,8 @@ impl<'a> Context<'a, '_> {
                             if tc.preferred_column == CoordType::MAX {
                                 tc.preferred_column = tb.cursor_visual_pos().x;
                             }
+
+                            tb.cursor_set_virtual_column(tc.preferred_column);
                         }
                         kbmod::ALT => tb.move_selected_lines(MoveLineDirection::Down),
                         kbmod::CTRL_ALT => {
@@ -2820,11 +2846,21 @@ impl<'a> Context<'a, '_> {
         }
 
         if change_preferred_column {
-            tc.preferred_column = tb.cursor_visual_pos().x;
+            tc.preferred_column = tb.cursor_caret_pos().x;
         }
 
         self.set_input_consumed();
         make_cursor_visible
+    }
+
+    /// Moves the caret left while it's in virtual space (= beyond the end of the line).
+    /// It moves by one column, or all the way back to the end of the line for word movements.
+    fn textarea_move_caret_left_in_virtual_space(tb: &mut TextBuffer, granularity: CursorMovement) {
+        let column = match granularity {
+            CursorMovement::Grapheme => tb.cursor_caret_pos().x - 1,
+            CursorMovement::Word => 0,
+        };
+        tb.cursor_set_virtual_column(column);
     }
 
     fn textarea_make_cursor_visible(&self, tc: &mut TextareaContent, node_prev: &Node) {
@@ -2833,7 +2869,7 @@ impl<'a> Context<'a, '_> {
         let mut scroll_y = tc.scroll_offset.y;
 
         let text_width = tb.text_width();
-        let cursor_x = tb.cursor_visual_pos().x;
+        let cursor_x = tb.cursor_caret_pos().x;
         scroll_x = scroll_x.min(cursor_x - 10);
         scroll_x = scroll_x.max(cursor_x - text_width + 10);
 
@@ -2853,7 +2889,7 @@ impl<'a> Context<'a, '_> {
         let mut scroll_x = tc.scroll_offset.x;
         let mut scroll_y = tc.scroll_offset.y;
 
-        scroll_x = scroll_x.min(tc.scroll_offset_x_max.max(tb.cursor_visual_pos().x) - 10);
+        scroll_x = scroll_x.min(tc.scroll_offset_x_max.max(tb.cursor_caret_pos().x) - 10);
         scroll_x = scroll_x.max(0);
         scroll_y = scroll_y.clamp(0, tb.visual_line_count() - 1);
 

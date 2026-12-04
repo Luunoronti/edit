@@ -161,7 +161,7 @@ pub fn draw_statusbar(ctx: &mut Context, state: &mut State) {
                 ctx.arena(),
                 "{}:{}",
                 tb.cursor_logical_pos().y + 1,
-                tb.cursor_logical_pos().x + 1
+                tb.cursor_logical_pos().x + tb.cursor_virtual_columns() + 1
             ),
         );
 
