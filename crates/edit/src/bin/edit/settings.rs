@@ -16,6 +16,9 @@ pub struct Settings {
     /// Use the terminal's default (and possibly transparent) background,
     /// even if the terminal didn't tell us what its colors are.
     pub transparent_background: bool,
+    /// The command lines of the formatters used for "Format Document", by language ID.
+    /// The first element is the program and the rest are its arguments.
+    pub formatters: Vec<(String, Vec<String>)>,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -37,6 +40,7 @@ impl Settings {
             file_associations: Vec::new(),
             virtual_space: false,
             transparent_background: false,
+            formatters: Vec::new(),
         }
     }
 
@@ -103,6 +107,22 @@ impl Settings {
                 return Err(apperr::Error::SettingsInvalid("editor.transparentBackground"));
             };
             self.transparent_background = enabled;
+        }
+
+        if let Some(f) = root.get_object("editor.formatters") {
+            for (id, value) in f.iter() {
+                // Either just the program, or the program followed by its arguments.
+                let command_line: Option<Vec<String>> = match value.as_array() {
+                    Some(args) => args.iter().map(|v| v.as_str().map(str::to_string)).collect(),
+                    None => value.as_str().map(|program| vec![program.to_string()]),
+                };
+                match command_line {
+                    Some(command_line) if !command_line.is_empty() => {
+                        self.formatters.push((id.to_string(), command_line));
+                    }
+                    _ => return Err(apperr::Error::SettingsInvalid("editor.formatters")),
+                }
+            }
         }
 
         Ok(())

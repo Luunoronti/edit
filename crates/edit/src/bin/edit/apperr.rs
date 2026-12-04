@@ -10,6 +10,8 @@ pub enum Error {
     SettingsInvalid(&'static str),
     Io(io::Error),
     Icu(icu::Error),
+    /// An external formatter failed. Contains the message to show.
+    Formatter(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

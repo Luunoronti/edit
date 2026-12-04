@@ -7,6 +7,7 @@ mod draw_editor;
 mod draw_filepicker;
 mod draw_menubar;
 mod draw_statusbar;
+mod format;
 mod localization;
 mod settings;
 mod state;
@@ -370,6 +371,13 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     if state.wants_save {
         draw_handle_save(ctx, state);
     }
+    if state.wants_format {
+        state.wants_format = false;
+        if let Err(err) = format::format_document(state) {
+            error_log_add(ctx, state, err);
+        }
+        ctx.needs_rerender();
+    }
     if state.wants_language_picker {
         draw_dialog_language_change(ctx, state);
     }
@@ -421,6 +429,8 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
         {
             state.wants_search.kind = StateSearchKind::Replace;
             state.wants_search.focus = true;
+        } else if key == vk::F8 {
+            state.wants_format = true;
         } else if key == vk::F6 {
             state.documents.activate_next();
         } else if key == kbmod::SHIFT | vk::F6 {

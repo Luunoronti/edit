@@ -2411,6 +2411,47 @@ impl TextBuffer {
         }
     }
 
+    /// Replaces the entire contents with `text`, as-is, as a single undoable edit.
+    /// This is meant for external tools that rewrite the document, such as formatters.
+    ///
+    /// The cursor stays on its line and column, as far as they still exist.
+    /// Returns `false` and does nothing if `text` is what the buffer already contains.
+    pub fn replace_contents(&mut self, text: &[u8]) -> bool {
+        if self.contents_equal(text) {
+            return false;
+        }
+
+        let pos = self.cursor.logical_pos;
+
+        // The grouping makes undo restore the cursor and selection as they are right now,
+        // and not as they are after the `select_all()` that we only do to replace everything.
+        self.edit_begin_grouping();
+        self.select_all();
+        self.write_raw(text);
+        self.edit_end_grouping();
+
+        self.cursor_move_to_logical(pos);
+        self.make_cursor_visible();
+        true
+    }
+
+    fn contents_equal(&self, mut text: &[u8]) -> bool {
+        if text.len() != self.text_length() {
+            return false;
+        }
+
+        let mut off = 0;
+        while !text.is_empty() {
+            let chunk = self.read_forward(off);
+            if chunk.is_empty() || !text.starts_with(chunk) {
+                return false;
+            }
+            off += chunk.len();
+            text = &text[chunk.len()..];
+        }
+        true
+    }
+
     /// Inserts the user input `text` at the current cursor position.
     /// Replaces tabs with whitespace if needed, etc.
     pub fn write_canon(&mut self, text: &[u8]) {
@@ -4357,6 +4398,31 @@ mod tests {
         .unwrap();
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
+    }
+
+    // Replacing everything is one undo step that puts the cursor and selection back where they were.
+    #[test]
+    fn test_replace_contents() {
+        let mut buf = prep_buffer("class A{\nint x;\n}\n");
+        buf.cursor_move_to_logical(Point { x: 3, y: 1 });
+        buf.selection_update_logical(Point { x: 5, y: 1 });
+        buf.mark_as_clean();
+
+        // Nothing changes if there's nothing to change.
+        assert!(!buf.replace_contents(b"class A{\nint x;\n}\n"));
+        assert!(!buf.is_dirty());
+
+        let before = buffer_state(&buf);
+        assert!(buf.replace_contents(b"class A\n{\n    int x;\n}\n"));
+        assert!(buf.is_dirty());
+        assert!(!buf.has_selection());
+        assert_eq!(buf.cursor_logical_pos(), Point { x: 1, y: 1 });
+        assert_round_trip(&mut buf, &before, "class A\n{\n    int x;\n}\n");
+
+        // Newlines are normalized to what the buffer uses, like for any other write.
+        let mut buf = prep_buffer("a\nb\n");
+        assert!(buf.replace_contents(b"a\r\n  b\r\n"));
+        assert_eq!(buffer_stored_bytes(&buf), b"a\n  b\n");
     }
 
     // The caret may only leave the text at the end of a line, and only if the feature is enabled.

@@ -862,6 +862,14 @@ vi = "Thay thế"
 zh-hans = "替换"
 zh-hant = "取代"
 
+[EditFormatDocument]
+en = "Format Document"
+pl = "Formatuj dokument"
+
+[ErrorNoFormatter]
+en = "No formatter is available for this file type"
+pl = "Brak formatera dla tego typu pliku"
+
 [EditSelectAll]
 en = "Select All"
 ar = "تحديد الكل"

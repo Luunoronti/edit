@@ -34,6 +34,7 @@ impl std::fmt::Display for FormatApperr {
             apperr::Error::Icu(icu::ICU_MISSING_ERROR) => f.write_str(loc(LocId::ErrorIcuMissing)),
             apperr::Error::Icu(ref err) => err.fmt(f),
             apperr::Error::Io(ref err) => err.fmt(f),
+            apperr::Error::Formatter(ref msg) => f.write_str(msg),
         }
     }
 }
@@ -172,6 +173,7 @@ pub struct State {
     pub encoding_picker_results: Option<Vec<icu::Encoding>>,
 
     pub wants_save: bool,
+    pub wants_format: bool,
     pub wants_statusbar_focus: bool,
     pub wants_indentation_picker: bool,
     pub wants_go_to_file: bool,
@@ -230,6 +232,7 @@ impl State {
             encoding_picker_results: Default::default(),
 
             wants_save: false,
+            wants_format: false,
             wants_statusbar_focus: false,
             wants_encoding_change: StateEncodingChange::None,
             wants_indentation_picker: false,
