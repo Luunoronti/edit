@@ -165,6 +165,11 @@ pub fn draw_statusbar(ctx: &mut Context, state: &mut State) {
             ),
         );
 
+        if !state.language_helper_status.is_empty() {
+            ctx.label("language-helper", &state.language_helper_status);
+            ctx.attr_overflow(Overflow::TruncateTail);
+        }
+
         // Tell the user that we're waiting for the second key of a chord.
         if let Some(prefix) = state.chord_prefix {
             ctx.label(

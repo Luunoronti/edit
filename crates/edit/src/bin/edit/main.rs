@@ -9,6 +9,7 @@ mod draw_filepicker;
 mod draw_menubar;
 mod draw_statusbar;
 mod format;
+mod language_helper;
 mod localization;
 mod settings;
 mod state;
@@ -130,7 +131,23 @@ fn run() -> apperr::Result<()> {
         // Process a batch of input.
         {
             let scratch = scratch_arena(None);
-            let read_timeout = vt_parser.read_timeout().min(tui.read_timeout());
+            let mut read_timeout = vt_parser.read_timeout().min(tui.read_timeout());
+
+            // The language helper answers asynchronously, and so we have to poll it.
+            //
+            // If the VT parser asks for a timeout however, it's in the middle of an escape
+            // sequence. Coming back any earlier would make it give up on that sequence.
+            let helper = language_helper::update(&mut state);
+            if vt_parser.read_timeout() == Duration::MAX {
+                match helper {
+                    language_helper::Update::Idle => {}
+                    language_helper::Update::Waiting => {
+                        read_timeout = read_timeout.min(Duration::from_millis(50));
+                    }
+                    // Don't wait for input, so that the changes are drawn right away.
+                    language_helper::Update::Changed => read_timeout = Duration::ZERO,
+                }
+            }
             let Some((resize, input)) = sys::read_stdin(&scratch, read_timeout) else {
                 break;
             };

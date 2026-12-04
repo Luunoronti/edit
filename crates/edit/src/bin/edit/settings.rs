@@ -19,6 +19,8 @@ pub struct Settings {
     /// The command lines of the formatters used for "Format Document", by language ID.
     /// The first element is the program and the rest are its arguments.
     pub formatters: Vec<(String, Vec<String>)>,
+    /// Whether to ask the language helper for semantic highlighting (C# only).
+    pub semantic_highlighting: bool,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -41,6 +43,7 @@ impl Settings {
             virtual_space: false,
             transparent_background: false,
             formatters: Vec::new(),
+            semantic_highlighting: true,
         }
     }
 
@@ -107,6 +110,13 @@ impl Settings {
                 return Err(apperr::Error::SettingsInvalid("editor.transparentBackground"));
             };
             self.transparent_background = enabled;
+        }
+
+        if let Some(value) = root.get("editor.semanticHighlighting") {
+            let Some(enabled) = value.as_bool() else {
+                return Err(apperr::Error::SettingsInvalid("editor.semanticHighlighting"));
+            };
+            self.semantic_highlighting = enabled;
         }
 
         if let Some(f) = root.get_object("editor.formatters") {

@@ -271,6 +271,88 @@ pub type TextBufferCell = SemiRefCell<TextBuffer>;
 /// the given text buffer(s) until after the layout process.
 pub type RcTextBuffer = Rc<TextBufferCell>;
 
+/// What a [`SemanticSpan`] refers to. The values are those used by the language helper.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SemanticKind {
+    Keyword = 1,
+    KeywordControl = 2,
+    Comment = 3,
+    String = 4,
+    StringEscape = 5,
+    Number = 6,
+    Operator = 7,
+    Class = 8,
+    Struct = 9,
+    Interface = 10,
+    Enum = 11,
+    Delegate = 12,
+    TypeParameter = 13,
+    Method = 14,
+    Local = 15,
+    Parameter = 16,
+    Preprocessor = 17,
+    ExcludedCode = 18,
+    DocComment = 19,
+    DocCommentTag = 20,
+    DocCommentAttribute = 21,
+    Label = 22,
+}
+
+impl SemanticKind {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        if (Self::Keyword as u8..=Self::Label as u8).contains(&value) {
+            // SAFETY: The enum is `repr(u8)` and all values in that range are valid.
+            Some(unsafe { mem::transmute::<u8, Self>(value) })
+        } else {
+            None
+        }
+    }
+
+    /// The colors of Visual Studio's "Dark" theme.
+    fn color(self) -> StraightRgba {
+        let rgb: u32 = match self {
+            Self::Keyword => 0x569cd6,
+            Self::KeywordControl => 0xd8a0df,
+            Self::Comment => 0x57a64a,
+            Self::String => 0xd69d85,
+            Self::StringEscape => 0xffd68f,
+            Self::Number => 0xb5cea8,
+            Self::Operator => 0xb4b4b4,
+            Self::Class | Self::Delegate => 0x4ec9b0,
+            Self::Struct => 0x86c691,
+            Self::Interface | Self::Enum | Self::TypeParameter => 0xb8d7a3,
+            Self::Method => 0xdcdcaa,
+            Self::Local | Self::Parameter => 0x9cdcfe,
+            Self::Preprocessor | Self::ExcludedCode => 0x9b9b9b,
+            Self::DocComment => 0x57a64a,
+            Self::DocCommentTag => 0x608b4e,
+            Self::DocCommentAttribute => 0xc8c8c8,
+            Self::Label => 0xc8c8c8,
+        };
+        StraightRgba::from_rgba(rgb << 8 | 0xff)
+    }
+}
+
+/// Where [`TextBuffer::render_highlight`] draws to.
+struct HighlightGeometry {
+    origin_x: CoordType,
+    origin_y: CoordType,
+    top: CoordType,
+    visible_top: CoordType,
+    visible_bottom: CoordType,
+    text_left: CoordType,
+    text_right: CoordType,
+}
+
+/// A highlighted range within a single logical line, in byte offsets from the line start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SemanticSpan {
+    pub start: u32,
+    pub end: u32,
+    pub kind: SemanticKind,
+}
+
 /// A text buffer for a text editor.
 pub struct TextBuffer {
     buffer: GapBuffer,
@@ -284,6 +366,17 @@ pub struct TextBuffer {
     active_edit_line_info: SemiRefCell<Option<ActiveEditLineInfo>>,
     active_edit_depth: i32,
     active_edit_off: usize,
+    // The line the active edit started on and the line count at that time.
+    active_edit_first_line: CoordType,
+    active_edit_lines_before: CoordType,
+
+    // Incremented whenever the contents change. Unlike the buffer generation, which undo
+    // rolls back, a version is never reused, which makes it safe to match up asynchronously
+    // computed results (see `semantic_lines`) with the contents they were computed for.
+    content_version: u64,
+    // Highlights computed by an external language service, indexed by logical line.
+    // Lines with `Some` are drawn using these and all others using the built-in highlighter.
+    semantic_lines: Vec<Option<Box<[SemanticSpan]>>>,
 
     stats: TextBufferStatistics,
     cursor: Cursor,
@@ -345,6 +438,11 @@ impl TextBuffer {
             active_edit_line_info: SemiRefCell::new(None),
             active_edit_depth: 0,
             active_edit_off: 0,
+            active_edit_first_line: 0,
+            active_edit_lines_before: 0,
+
+            content_version: 0,
+            semantic_lines: Vec::new(),
 
             stats: TextBufferStatistics { logical_lines: 1, visual_lines: 1 },
             cursor: Default::default(),
@@ -694,6 +792,88 @@ impl TextBuffer {
     pub fn set_language(&mut self, language: Option<&'static Language>) {
         self.language = language;
         self.highlighter_cache.invalidate_from(0);
+        self.semantic_lines.clear();
+    }
+
+    /// Identifies the current contents: It changes whenever they do and is never reused.
+    pub fn content_version(&self) -> u64 {
+        self.content_version
+    }
+
+    /// Whether [`TextBuffer::set_semantic_highlights`] was called for the current contents,
+    /// or for previous ones and the results are still (partially) in use.
+    pub fn has_semantic_highlights(&self) -> bool {
+        !self.semantic_lines.is_empty()
+    }
+
+    /// Replaces the built-in syntax highlighting with the given, externally computed one.
+    ///
+    /// `version` is the [`TextBuffer::content_version`] the `spans` were computed for.
+    /// If the contents have changed since, they're stale and this returns `false`.
+    /// `spans` are `(logical line, span)` pairs. Per line they must be sorted and not overlap.
+    ///
+    /// Later edits invalidate the lines they touch, which then fall back to the built-in
+    /// highlighting until this is called again, and keep all other lines in place.
+    pub fn set_semantic_highlights(
+        &mut self,
+        version: u64,
+        spans: &[(CoordType, SemanticSpan)],
+    ) -> bool {
+        if version != self.content_version {
+            return false;
+        }
+
+        let mut lines: Vec<Vec<SemanticSpan>> = Vec::new();
+        lines.resize_with(self.stats.logical_lines.max(0) as usize, Vec::new);
+        for &(y, span) in spans {
+            if let Some(line) = lines.get_mut(y as usize)
+                && span.start < span.end
+                && line.last().is_none_or(|prev| prev.end <= span.start)
+            {
+                line.push(span);
+            }
+        }
+
+        self.semantic_lines = lines.into_iter().map(|line| Some(line.into_boxed_slice())).collect();
+        true
+    }
+
+    /// Goes back to the built-in syntax highlighting.
+    pub fn clear_semantic_highlights(&mut self) {
+        self.semantic_lines.clear();
+    }
+
+    /// Keeps `semantic_lines` in sync with an edit: The lines `first..=last` have changed
+    /// and `delta` lines were added (or removed if negative) after `first`.
+    fn semantic_lines_edited(&mut self, first: CoordType, last: CoordType, delta: CoordType) {
+        if self.semantic_lines.is_empty() {
+            return;
+        }
+
+        let len = self.semantic_lines.len();
+        let first = (first.max(0) as usize).min(len);
+        let after = (first + 1).min(len);
+
+        if delta > 0 {
+            self.semantic_lines.splice(after..after, (0..delta).map(|_| None));
+        } else if delta < 0 {
+            let end = (after + (-delta) as usize).min(len);
+            self.semantic_lines.drain(after..end);
+        }
+
+        let len = self.semantic_lines.len();
+        let last = (last.max(0) as usize + 1).min(len);
+        for line in &mut self.semantic_lines[first.min(last)..last] {
+            *line = None;
+        }
+    }
+
+    /// Like [`TextBuffer::semantic_lines_edited`] if all we know is where the changes start.
+    fn semantic_lines_edited_from(&mut self, first: CoordType) {
+        if !self.semantic_lines.is_empty() {
+            self.semantic_lines.truncate(first.max(0) as usize);
+            self.semantic_lines.resize(self.stats.logical_lines.max(0) as usize, None);
+        }
     }
 
     /// Sets a ruler column, e.g. 80.
@@ -706,6 +886,7 @@ impl TextBuffer {
     }
 
     fn recalc_after_content_changed(&mut self) {
+        self.content_version += 1;
         self.cursor_virtual_columns = 0;
         self.reflow_internal(false);
     }
@@ -773,6 +954,8 @@ impl TextBuffer {
         self.undo_barrier();
         self.cursor = Default::default();
         self.cursor_virtual_columns = 0;
+        self.content_version += 1;
+        self.semantic_lines.clear();
         self.newline_normalization = None;
         self.set_selection(None);
         self.mark_as_clean();
@@ -2232,19 +2415,43 @@ impl TextBuffer {
         // Start from the rendering cursor which is at the beginning of the visible area.
         let mut cursor = self.cursor_for_rendering.unwrap();
 
-        // Visible vertical range in visual coordinates.
-        let visible_top = origin.y;
-        let visible_bottom = origin.y + destination.height();
-
-        // Text area boundaries in screen coordinates (excluding margin).
-        let text_left = destination.left + self.margin_width;
-        let text_right = destination.right;
+        let g = HighlightGeometry {
+            origin_x: origin.x,
+            origin_y: origin.y,
+            top: destination.top,
+            // Visible vertical range in visual coordinates.
+            visible_top: origin.y,
+            visible_bottom: origin.y + destination.height(),
+            // Text area boundaries in screen coordinates (excluding margin).
+            text_left: destination.left + self.margin_width,
+            text_right: destination.right,
+        };
 
         for logical_y in logical_y_range {
             // Seek cursor to the start of this logical line for efficient lookups.
             // This is important because highlights are sorted by offset within
             // each logical line.
             cursor = self.goto_line_start(cursor, logical_y);
+
+            // If a language service told us how to color this line, that's what we use.
+            if let Some(Some(spans)) = self.semantic_lines.get(logical_y as usize) {
+                let line_offset = cursor.offset;
+                let limit = self.text_length();
+
+                for span in spans.iter() {
+                    let beg_offset = (line_offset + span.start as usize).min(limit);
+                    let end_offset = (line_offset + span.end as usize).min(limit);
+                    let beg = self.cursor_move_to_offset_internal(cursor, beg_offset);
+                    let end = self.cursor_move_to_offset_internal(beg, end_offset);
+                    cursor = end;
+
+                    // A span that leaves its line can only be a stale one. Don't draw it.
+                    if end.logical_pos.y == logical_y {
+                        Self::render_highlight(fb, &g, beg, end, Some(span.kind.color()), None);
+                    }
+                }
+                continue;
+            }
 
             let scratch = scratch_arena(None);
             let highlights =
@@ -2307,70 +2514,82 @@ impl TextBuffer {
                     _ => None,
                 };
 
-                // Handle the case where the highlight spans multiple visual lines
-                // due to word wrapping. The range is [beg, end) in terms of offsets,
-                // which maps to visual lines [beg.visual_pos.y, end.visual_pos.y].
-                //
-                // When beg and end are on the same visual line, we highlight
-                // [beg.visual_pos.x, end.visual_pos.x).
-                //
-                // When they span multiple lines:
-                // - First line: [beg.visual_pos.x, end_of_line)
-                // - Middle lines: [0, end_of_line)
-                // - Last line: [0, end.visual_pos.x)
-                //
-                // However, if end.visual_pos.x == 0, the last line has no content
-                // to highlight (the span ends exactly at the line boundary).
-                let visual_y_end = if end.visual_pos.x == 0 && end.visual_pos.y > beg.visual_pos.y {
-                    // The span ends at position 0 of a new visual line, meaning
-                    // it actually ends at the end of the previous visual line.
-                    end.visual_pos.y - 1
-                } else {
-                    end.visual_pos.y
-                };
+                Self::render_highlight(fb, &g, beg, end, color, attr);
+            }
+        }
+    }
 
-                // Use min/max to skip visual lines outside the visible vertical range.
-                for visual_y in
-                    beg.visual_pos.y.max(visible_top)..(visual_y_end + 1).min(visible_bottom)
-                {
-                    let vis_left = if visual_y == beg.visual_pos.y {
-                        beg.visual_pos.x
-                    } else {
-                        // Wrapped continuation lines start at visual x=0.
-                        0
-                    };
-                    let vis_right = if visual_y == end.visual_pos.y {
-                        end.visual_pos.x
-                    } else {
-                        // Line extends to the word wrap column or beyond.
-                        COORD_TYPE_SAFE_MAX
-                    };
+    /// Colors the text between `beg` and `end`, which must be on the same logical line.
+    fn render_highlight(
+        fb: &mut Framebuffer,
+        g: &HighlightGeometry,
+        beg: Cursor,
+        end: Cursor,
+        color: Option<StraightRgba>,
+        attr: Option<Attributes>,
+    ) {
+        // Handle the case where the highlight spans multiple visual lines
+        // due to word wrapping. The range is [beg, end) in terms of offsets,
+        // which maps to visual lines [beg.visual_pos.y, end.visual_pos.y].
+        //
+        // When beg and end are on the same visual line, we highlight
+        // [beg.visual_pos.x, end.visual_pos.x).
+        //
+        // When they span multiple lines:
+        // - First line: [beg.visual_pos.x, end_of_line)
+        // - Middle lines: [0, end_of_line)
+        // - Last line: [0, end.visual_pos.x)
+        //
+        // However, if end.visual_pos.x == 0, the last line has no content
+        // to highlight (the span ends exactly at the line boundary).
+        let visual_y_end = if end.visual_pos.x == 0 && end.visual_pos.y > beg.visual_pos.y {
+            // The span ends at position 0 of a new visual line, meaning
+            // it actually ends at the end of the previous visual line.
+            end.visual_pos.y - 1
+        } else {
+            end.visual_pos.y
+        };
 
-                    // Convert to screen coordinates.
-                    let screen_left = text_left + vis_left - origin.x;
-                    let screen_right = (text_left + vis_right - origin.x).min(text_right);
-                    let screen_y = destination.top + visual_y - origin.y;
+        // Use min/max to skip visual lines outside the visible vertical range.
+        for visual_y in
+            beg.visual_pos.y.max(g.visible_top)..(visual_y_end + 1).min(g.visible_bottom)
+        {
+            let vis_left = if visual_y == beg.visual_pos.y {
+                beg.visual_pos.x
+            } else {
+                // Wrapped continuation lines start at visual x=0.
+                0
+            };
+            let vis_right = if visual_y == end.visual_pos.y {
+                end.visual_pos.x
+            } else {
+                // Line extends to the word wrap column or beyond.
+                COORD_TYPE_SAFE_MAX
+            };
 
-                    // Create the target rectangle, clamped to the text area.
-                    let rect = Rect {
-                        left: screen_left.max(text_left),
-                        top: screen_y,
-                        right: screen_right,
-                        bottom: screen_y + 1,
-                    };
+            // Convert to screen coordinates.
+            let screen_left = g.text_left + vis_left - g.origin_x;
+            let screen_right = (g.text_left + vis_right - g.origin_x).min(g.text_right);
+            let screen_y = g.top + visual_y - g.origin_y;
 
-                    // Skip empty or invalid rectangles.
-                    if rect.left >= rect.right {
-                        continue;
-                    }
+            // Create the target rectangle, clamped to the text area.
+            let rect = Rect {
+                left: screen_left.max(g.text_left),
+                top: screen_y,
+                right: screen_right,
+                bottom: screen_y + 1,
+            };
 
-                    if let Some(color) = color {
-                        fb.blend_fg(rect, color);
-                    }
-                    if let Some(attr) = attr {
-                        fb.replace_attr(rect, Attributes::All, attr);
-                    }
-                }
+            // Skip empty or invalid rectangles.
+            if rect.left >= rect.right {
+                continue;
+            }
+
+            if let Some(color) = color {
+                fb.blend_fg(rect, color);
+            }
+            if let Some(attr) = attr {
+                fb.replace_attr(rect, Attributes::All, attr);
             }
         }
     }
@@ -3039,6 +3258,9 @@ impl TextBuffer {
         let cursor_virtual_columns_before = self.cursor_virtual_columns;
         self.set_cursor_internal(cursor);
 
+        self.active_edit_first_line = cursor.logical_pos.y;
+        self.active_edit_lines_before = self.stats.logical_lines;
+
         self.redo_stack.clear();
 
         let (coalesces, previous_group) = if history_type != HistoryType::Other
@@ -3200,6 +3422,13 @@ impl TextBuffer {
             debug_assert!(!entry.deleted.is_empty() || !entry.added.is_empty());
             self.highlighter_cache.invalidate_from(entry.logical_y);
         }
+
+        // The edit started on line `a` and the cursor is where it ended. If that's further
+        // down, text was inserted and all of `a..=b` is new. If it's further up, text was
+        // deleted backward and only `b` remains of the lines that were touched.
+        let (a, b) = (self.active_edit_first_line, self.cursor.logical_pos.y);
+        let delta = self.stats.logical_lines - self.active_edit_lines_before;
+        self.semantic_lines_edited(a.min(b), b, delta);
 
         self.edit_layout_finish();
         self.recalc_after_content_changed();
@@ -3461,6 +3690,7 @@ impl TextBuffer {
         let virtual_columns = self.cursor_virtual_columns;
 
         self.highlighter_cache.invalidate_from(damage_start);
+        self.semantic_lines_edited_from(damage_start);
         self.recalc_after_content_changed();
 
         // This validates that the cursor is still at the end of a line, etc.
@@ -4408,6 +4638,82 @@ mod tests {
         .unwrap();
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
+    }
+
+    // Semantic highlights follow the text: Edited lines lose theirs, all others keep them,
+    // even if they move up or down.
+    #[test]
+    fn test_semantic_highlights_follow_edits() {
+        fn span(start: u32, end: u32) -> SemanticSpan {
+            SemanticSpan { start, end, kind: SemanticKind::Class }
+        }
+        // Which lines have highlights, and where the first one starts, as a marker.
+        fn lines(buf: &TextBuffer) -> Vec<Option<u32>> {
+            buf.semantic_lines
+                .iter()
+                .map(|line| line.as_ref().map(|spans| spans.first().map_or(u32::MAX, |s| s.start)))
+                .collect()
+        }
+        fn prep() -> TextBuffer {
+            let mut buf = prep_buffer("aaaa\nbbbb\ncccc\ndddd");
+            let version = buf.content_version();
+            let spans = [(0, span(0, 1)), (1, span(1, 2)), (2, span(2, 3)), (3, span(3, 4))];
+            assert!(buf.set_semantic_highlights(version, &spans));
+            assert_eq!(lines(&buf), [Some(0), Some(1), Some(2), Some(3)]);
+            buf
+        }
+
+        // Results for other contents are refused.
+        let mut buf = prep();
+        let version = buf.content_version();
+        buf.write_raw(b"x");
+        assert_ne!(buf.content_version(), version);
+        assert!(!buf.set_semantic_highlights(version, &[]));
+        // Typing only affects the line it happens on.
+        assert_eq!(lines(&buf), [None, Some(1), Some(2), Some(3)]);
+
+        // Inserting lines moves the ones below down.
+        let mut buf = prep();
+        buf.cursor_move_to_logical(Point { x: 2, y: 1 });
+        buf.write_raw(b"1\n2\n3");
+        assert_eq!(lines(&buf), [Some(0), None, None, None, Some(2), Some(3)]);
+        assert_eq!(buf.semantic_lines.len() as CoordType, buf.logical_line_count());
+
+        // Deleting forward across lines moves the ones below up.
+        let mut buf = prep();
+        buf.cursor_move_to_logical(Point { x: 2, y: 0 });
+        buf.selection_update_logical(Point { x: 2, y: 2 });
+        buf.write_raw(b"");
+        assert_eq!(buffer_stored_bytes(&buf), b"aacc\ndddd");
+        assert_eq!(lines(&buf), [None, Some(3)]);
+
+        // Same for deleting backward.
+        let mut buf = prep();
+        buf.cursor_move_to_logical(Point { x: 0, y: 2 });
+        buf.delete(CursorMovement::Grapheme, -1);
+        assert_eq!(buffer_stored_bytes(&buf), b"aaaa\nbbbbcccc\ndddd");
+        assert_eq!(lines(&buf), [Some(0), None, Some(3)]);
+
+        // Replacing a multi-line selection with multi-line text.
+        let mut buf = prep();
+        buf.cursor_move_to_logical(Point { x: 1, y: 1 });
+        buf.selection_update_logical(Point { x: 1, y: 2 });
+        buf.write_raw(b"1\n2\n3");
+        assert_eq!(buffer_stored_bytes(&buf), b"aaaa\nb1\n2\n3ccc\ndddd");
+        assert_eq!(lines(&buf), [Some(0), None, None, None, Some(3)]);
+
+        // Undo only tells us where the changes start, so everything below is invalidated.
+        buf.undo();
+        assert_eq!(lines(&buf), [Some(0), None, None, None]);
+        assert_eq!(buf.semantic_lines.len() as CoordType, buf.logical_line_count());
+
+        // Lines without spans are still known to have none.
+        let mut buf = prep_buffer("a\nb\n");
+        let version = buf.content_version();
+        assert!(buf.set_semantic_highlights(version, &[(1, span(0, 1))]));
+        assert_eq!(lines(&buf), [Some(u32::MAX), Some(0), Some(u32::MAX)]);
+        buf.clear_semantic_highlights();
+        assert!(!buf.has_semantic_highlights());
     }
 
     // Replacing everything is one undo step that puts the cursor and selection back where they were.

@@ -15,6 +15,7 @@ use edit::{buffer, icu};
 
 use crate::apperr;
 use crate::documents::DocumentManager;
+use crate::language_helper::LanguageHelper;
 use crate::localization::*;
 
 #[repr(transparent)]
@@ -196,6 +197,12 @@ pub struct State {
     pub goto_target: String,
     pub goto_invalid: bool,
 
+    pub language_helper: Option<LanguageHelper>,
+    // Set if the helper couldn't be started or died, so that we don't keep trying.
+    pub language_helper_unavailable: bool,
+    // What the helper is busy with, e.g. loading a project. Shown in the status bar.
+    pub language_helper_status: String,
+
     pub osc_title_file_status: OscTitleFileStatus,
     pub osc_clipboard_sync: bool,
     pub osc_clipboard_always_send: bool,
@@ -253,6 +260,10 @@ impl State {
             wants_goto: false,
             goto_target: Default::default(),
             goto_invalid: false,
+
+            language_helper: None,
+            language_helper_unavailable: false,
+            language_helper_status: String::new(),
 
             osc_title_file_status: Default::default(),
             osc_clipboard_sync: false,
