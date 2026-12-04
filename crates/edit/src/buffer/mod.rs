@@ -334,6 +334,22 @@ impl SemanticKind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum DiagnosticSeverity {
+    Warning = 1,
+    Error = 2,
+}
+
+/// An error or warning about a range within a single logical line.
+/// Like with [`SemanticSpan`], the range is in byte offsets from the line start.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Diagnostic {
+    pub start: u32,
+    pub end: u32,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+}
+
 /// Where [`TextBuffer::render_highlight`] draws to.
 struct HighlightGeometry {
     origin_x: CoordType,
@@ -377,6 +393,8 @@ pub struct TextBuffer {
     // Highlights computed by an external language service, indexed by logical line.
     // Lines with `Some` are drawn using these and all others using the built-in highlighter.
     semantic_lines: Vec<Option<Box<[SemanticSpan]>>>,
+    // Errors and warnings found by an external language service, indexed by logical line.
+    diagnostic_lines: Vec<Vec<Diagnostic>>,
 
     stats: TextBufferStatistics,
     cursor: Cursor,
@@ -443,6 +461,7 @@ impl TextBuffer {
 
             content_version: 0,
             semantic_lines: Vec::new(),
+            diagnostic_lines: Vec::new(),
 
             stats: TextBufferStatistics { logical_lines: 1, visual_lines: 1 },
             cursor: Default::default(),
@@ -793,6 +812,7 @@ impl TextBuffer {
         self.language = language;
         self.highlighter_cache.invalidate_from(0);
         self.semantic_lines.clear();
+        self.diagnostic_lines.clear();
     }
 
     /// Identifies the current contents: It changes whenever they do and is never reused.
@@ -843,37 +863,119 @@ impl TextBuffer {
         self.semantic_lines.clear();
     }
 
-    /// Keeps `semantic_lines` in sync with an edit: The lines `first..=last` have changed
-    /// and `delta` lines were added (or removed if negative) after `first`.
-    fn semantic_lines_edited(&mut self, first: CoordType, last: CoordType, delta: CoordType) {
-        if self.semantic_lines.is_empty() {
-            return;
+    /// Sets the errors and warnings to mark in the text. Works like
+    /// [`TextBuffer::set_semantic_highlights`], except that diagnostics may overlap.
+    ///
+    /// Later edits remove the diagnostics of the lines they touch, as they're likely
+    /// outdated then, and keep all others in place until this is called again.
+    pub fn set_diagnostics(
+        &mut self,
+        version: u64,
+        diagnostics: &[(CoordType, Diagnostic)],
+    ) -> bool {
+        if version != self.content_version {
+            return false;
         }
 
-        let len = self.semantic_lines.len();
-        let first = (first.max(0) as usize).min(len);
-        let after = (first + 1).min(len);
-
-        if delta > 0 {
-            self.semantic_lines.splice(after..after, (0..delta).map(|_| None));
-        } else if delta < 0 {
-            let end = (after + (-delta) as usize).min(len);
-            self.semantic_lines.drain(after..end);
+        let mut lines: Vec<Vec<Diagnostic>> = Vec::new();
+        if !diagnostics.is_empty() {
+            lines.resize_with(self.stats.logical_lines.max(0) as usize, Vec::new);
+            for (y, diagnostic) in diagnostics {
+                if let Some(line) = lines.get_mut(*y as usize)
+                    && diagnostic.start < diagnostic.end
+                {
+                    line.push(diagnostic.clone());
+                }
+            }
         }
 
-        let len = self.semantic_lines.len();
-        let last = (last.max(0) as usize + 1).min(len);
-        for line in &mut self.semantic_lines[first.min(last)..last] {
-            *line = None;
-        }
+        self.diagnostic_lines = lines;
+        true
     }
 
-    /// Like [`TextBuffer::semantic_lines_edited`] if all we know is where the changes start.
-    fn semantic_lines_edited_from(&mut self, first: CoordType) {
-        if !self.semantic_lines.is_empty() {
-            self.semantic_lines.truncate(first.max(0) as usize);
-            self.semantic_lines.resize(self.stats.logical_lines.max(0) as usize, None);
+    /// The number of (errors, warnings) set via [`TextBuffer::set_diagnostics`].
+    /// A diagnostic that spans multiple lines counts once per line.
+    pub fn diagnostic_counts(&self) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for diagnostic in self.diagnostic_lines.iter().flatten() {
+            match diagnostic.severity {
+                DiagnosticSeverity::Error => counts.0 += 1,
+                DiagnosticSeverity::Warning => counts.1 += 1,
+            }
         }
+        counts
+    }
+
+    /// The diagnostic to tell the user about, given where the cursor is: The one under the
+    /// cursor, or else the first one on its line. Errors take precedence over warnings.
+    pub fn diagnostic_at_cursor(&self) -> Option<&Diagnostic> {
+        let y = self.cursor.logical_pos.y;
+        let line = self.diagnostic_lines.get(y as usize)?;
+        if line.is_empty() {
+            return None;
+        }
+
+        let line_start = self.goto_line_start(self.cursor, y);
+        let x = (self.cursor.offset - line_start.offset) as u32;
+        let under_cursor = |d: &&Diagnostic| d.start <= x && x <= d.end;
+
+        // `max_by_key` returns the last maximum, but we want the first. Hence the `rev()`.
+        line.iter()
+            .rev()
+            .filter(under_cursor)
+            .max_by_key(|d| d.severity)
+            .or_else(|| line.iter().rev().max_by_key(|d| d.severity))
+    }
+
+    /// Keeps the per-line information of language services in sync with an edit: The lines
+    /// `first..=last` have changed and `delta` lines were added (or removed if negative)
+    /// after `first`.
+    fn line_info_edited(&mut self, first: CoordType, last: CoordType, delta: CoordType) {
+        fn edited<T: Default>(
+            lines: &mut Vec<T>,
+            first: CoordType,
+            last: CoordType,
+            delta: CoordType,
+        ) {
+            if lines.is_empty() {
+                return;
+            }
+
+            let len = lines.len();
+            let first = (first.max(0) as usize).min(len);
+            let after = (first + 1).min(len);
+
+            if delta > 0 {
+                lines.splice(after..after, (0..delta).map(|_| T::default()));
+            } else if delta < 0 {
+                let end = (after + (-delta) as usize).min(len);
+                lines.drain(after..end);
+            }
+
+            let len = lines.len();
+            let last = (last.max(0) as usize + 1).min(len);
+            for line in &mut lines[first.min(last)..last] {
+                *line = T::default();
+            }
+        }
+
+        edited(&mut self.semantic_lines, first, last, delta);
+        edited(&mut self.diagnostic_lines, first, last, delta);
+    }
+
+    /// Like [`TextBuffer::line_info_edited`] if all we know is where the changes start.
+    fn line_info_edited_from(&mut self, first: CoordType) {
+        fn edited<T: Default + Clone>(lines: &mut Vec<T>, first: usize, total: usize) {
+            if !lines.is_empty() {
+                lines.truncate(first);
+                lines.resize(total, T::default());
+            }
+        }
+
+        let first = first.max(0) as usize;
+        let total = self.stats.logical_lines.max(0) as usize;
+        edited(&mut self.semantic_lines, first, total);
+        edited(&mut self.diagnostic_lines, first, total);
     }
 
     /// Sets a ruler column, e.g. 80.
@@ -956,6 +1058,7 @@ impl TextBuffer {
         self.cursor_virtual_columns = 0;
         self.content_version += 1;
         self.semantic_lines.clear();
+        self.diagnostic_lines.clear();
         self.newline_normalization = None;
         self.set_selection(None);
         self.mark_as_clean();
@@ -2332,6 +2435,7 @@ impl TextBuffer {
         let logical_y_beg = self.cursor_for_rendering.unwrap().logical_pos.y;
         let logical_y_end = cursor.logical_pos.y + 1;
         self.render_apply_highlights(origin, destination, logical_y_beg..logical_y_end, fb);
+        self.render_apply_diagnostics(origin, destination, logical_y_beg..logical_y_end, fb);
 
         // Colorize the margin that we wrote above.
         if self.margin_width > 0 {
@@ -2447,7 +2551,8 @@ impl TextBuffer {
 
                     // A span that leaves its line can only be a stale one. Don't draw it.
                     if end.logical_pos.y == logical_y {
-                        Self::render_highlight(fb, &g, beg, end, Some(span.kind.color()), None);
+                        let fg = Some(span.kind.color());
+                        Self::render_highlight(fb, &g, beg, end, fg, None, None);
                     }
                 }
                 continue;
@@ -2514,7 +2619,65 @@ impl TextBuffer {
                     _ => None,
                 };
 
-                Self::render_highlight(fb, &g, beg, end, color, attr);
+                let attr = attr.map(|attr| (Attributes::All, attr));
+                Self::render_highlight(fb, &g, beg, end, color, None, attr);
+            }
+        }
+    }
+
+    /// Marks the errors and warnings of [`TextBuffer::set_diagnostics`] in the text.
+    fn render_apply_diagnostics(
+        &mut self,
+        origin: Point,
+        destination: Rect,
+        logical_y_range: Range<CoordType>,
+        fb: &mut Framebuffer,
+    ) {
+        if self.diagnostic_lines.is_empty() {
+            return;
+        }
+
+        let g = HighlightGeometry {
+            origin_x: origin.x,
+            origin_y: origin.y,
+            top: destination.top,
+            visible_top: origin.y,
+            visible_bottom: origin.y + destination.height(),
+            text_left: destination.left + self.margin_width,
+            text_right: destination.right,
+        };
+        let limit = self.text_length();
+        let mut cursor = self.cursor_for_rendering.unwrap();
+
+        for logical_y in logical_y_range {
+            let Some(diagnostics) = self.diagnostic_lines.get(logical_y as usize) else {
+                break;
+            };
+            if diagnostics.is_empty() {
+                continue;
+            }
+
+            let line_start = self.goto_line_start(cursor, logical_y);
+            cursor = line_start;
+
+            for diagnostic in diagnostics {
+                let beg_offset = (line_start.offset + diagnostic.start as usize).min(limit);
+                let end_offset = (line_start.offset + diagnostic.end as usize).min(limit);
+                // Diagnostics may overlap, so unlike highlights these don't chain.
+                let beg = self.cursor_move_to_offset_internal(line_start, beg_offset);
+                let end = self.cursor_move_to_offset_internal(beg, end_offset);
+                if end.logical_pos.y != logical_y {
+                    continue;
+                }
+
+                // Not every terminal can draw colored or curly underlines, and so the
+                // severity is conveyed by tinting the background instead.
+                let bg = match diagnostic.severity {
+                    DiagnosticSeverity::Error => StraightRgba::from_rgba(0xff3e3060),
+                    DiagnosticSeverity::Warning => StraightRgba::from_rgba(0xffc94450),
+                };
+                let attr = Some((Attributes::Underlined, Attributes::Underlined));
+                Self::render_highlight(fb, &g, beg, end, None, Some(bg), attr);
             }
         }
     }
@@ -2525,8 +2688,10 @@ impl TextBuffer {
         g: &HighlightGeometry,
         beg: Cursor,
         end: Cursor,
-        color: Option<StraightRgba>,
-        attr: Option<Attributes>,
+        fg: Option<StraightRgba>,
+        bg: Option<StraightRgba>,
+        // The mask of attributes to replace, and what to replace them with.
+        attr: Option<(Attributes, Attributes)>,
     ) {
         // Handle the case where the highlight spans multiple visual lines
         // due to word wrapping. The range is [beg, end) in terms of offsets,
@@ -2585,11 +2750,14 @@ impl TextBuffer {
                 continue;
             }
 
-            if let Some(color) = color {
-                fb.blend_fg(rect, color);
+            if let Some(fg) = fg {
+                fb.blend_fg(rect, fg);
             }
-            if let Some(attr) = attr {
-                fb.replace_attr(rect, Attributes::All, attr);
+            if let Some(bg) = bg {
+                fb.blend_bg(rect, bg);
+            }
+            if let Some((mask, attr)) = attr {
+                fb.replace_attr(rect, mask, attr);
             }
         }
     }
@@ -3428,7 +3596,7 @@ impl TextBuffer {
         // deleted backward and only `b` remains of the lines that were touched.
         let (a, b) = (self.active_edit_first_line, self.cursor.logical_pos.y);
         let delta = self.stats.logical_lines - self.active_edit_lines_before;
-        self.semantic_lines_edited(a.min(b), b, delta);
+        self.line_info_edited(a.min(b), b, delta);
 
         self.edit_layout_finish();
         self.recalc_after_content_changed();
@@ -3690,7 +3858,7 @@ impl TextBuffer {
         let virtual_columns = self.cursor_virtual_columns;
 
         self.highlighter_cache.invalidate_from(damage_start);
-        self.semantic_lines_edited_from(damage_start);
+        self.line_info_edited_from(damage_start);
         self.recalc_after_content_changed();
 
         // This validates that the cursor is still at the end of a line, etc.
@@ -4714,6 +4882,58 @@ mod tests {
         assert_eq!(lines(&buf), [Some(u32::MAX), Some(0), Some(u32::MAX)]);
         buf.clear_semantic_highlights();
         assert!(!buf.has_semantic_highlights());
+    }
+
+    // Diagnostics follow the text like semantic highlights do, and the one to
+    // report depends on where the cursor is.
+    #[test]
+    fn test_diagnostics() {
+        fn diag(start: u32, end: u32, severity: DiagnosticSeverity, message: &str) -> Diagnostic {
+            Diagnostic { start, end, severity, message: message.to_string() }
+        }
+        use DiagnosticSeverity::{Error, Warning};
+
+        let mut buf = prep_buffer("aaaa bbbb\ncccc\ndddd");
+        let version = buf.content_version();
+        let diagnostics = [
+            (0, diag(0, 4, Warning, "w1")),
+            (0, diag(2, 4, Error, "e1")),
+            (0, diag(5, 9, Warning, "w2")),
+            (2, diag(0, 4, Error, "e2")),
+        ];
+        assert!(!buf.set_diagnostics(version + 1, &diagnostics));
+        assert!(buf.set_diagnostics(version, &diagnostics));
+        assert_eq!(buf.diagnostic_counts(), (2, 2));
+
+        let at = |buf: &mut TextBuffer, x, y| {
+            buf.cursor_move_to_logical(Point { x, y });
+            buf.diagnostic_at_cursor().map(|d| d.message.clone())
+        };
+        // Only the warning is under the cursor.
+        assert_eq!(at(&mut buf, 1, 0).as_deref(), Some("w1"));
+        // Both are, and the error wins.
+        assert_eq!(at(&mut buf, 3, 0).as_deref(), Some("e1"));
+        assert_eq!(at(&mut buf, 7, 0).as_deref(), Some("w2"));
+        // A line without diagnostics.
+        assert_eq!(at(&mut buf, 2, 1), None);
+        // Not under the cursor, but on its line.
+        let mut buf2 = prep_buffer("aaaa bbbb");
+        let version2 = buf2.content_version();
+        assert!(buf2.set_diagnostics(version2, &[(0, diag(0, 2, Warning, "w"))]));
+        assert_eq!(at(&mut buf2, 8, 0).as_deref(), Some("w"));
+
+        // Inserting a line above moves them down. Editing a line removes its diagnostics.
+        buf.cursor_move_to_logical(Point { x: 0, y: 1 });
+        buf.write_raw(b"new\n");
+        assert_eq!(buf.diagnostic_counts(), (2, 2));
+        assert_eq!(at(&mut buf, 2, 3).as_deref(), Some("e2"));
+        buf.write_raw(b"x");
+        assert_eq!(buf.diagnostic_counts(), (1, 2));
+
+        // No diagnostics at all is a valid answer too.
+        let version = buf.content_version();
+        assert!(buf.set_diagnostics(version, &[]));
+        assert_eq!(buf.diagnostic_counts(), (0, 0));
     }
 
     // Replacing everything is one undo step that puts the cursor and selection back where they were.

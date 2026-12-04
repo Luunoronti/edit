@@ -8,10 +8,17 @@
 //   <- failed <key> <version>\n                  (instead of a result, if we couldn't tell)
 //   <- result <key> <version> <span count>\n
 //      <line> <start> <end> <kind>\n                (span count times)
+//   <- diagnostics <key> <version> <count>\n        (always follows a result)
+//      <line> <start> <end> <severity> <message>\n  (count times)
 //
 // `key` and `version` are opaque to us and echoed back. `path` may be empty. Both `path` and
 // `text` are UTF-8. Spans are sorted, don't overlap, never cross lines, and `start` and `end`
 // are UTF-8 byte offsets into their line. `kind` is one of the `Kind` values below.
+//
+// Diagnostics are the errors (severity 2) and warnings (severity 1) of the compiler. They
+// may overlap and those that span multiple lines are reported once per line. They're sent
+// separately, because they take longer to compute and the colors shouldn't have to wait.
+// Files that don't belong to a project get none: Almost all of them would be bogus.
 //
 // The first request for a file loads the project it belongs to, which can take a while.
 // Requests are handled one at a time, in order.
@@ -44,10 +51,11 @@ while (ReadLine(stdin) is { } line)
     var path = utf8.GetString(ReadExactly(stdin, int.Parse(parts[3])));
     var text = utf8.GetString(ReadExactly(stdin, int.Parse(parts[4])));
 
+    Document document;
     List<Span> spans;
     try
     {
-        var document = projects.GetDocument(path, text);
+        document = projects.GetDocument(path, text);
         spans = Classify(document, text);
     }
     catch (Exception e)
@@ -63,6 +71,25 @@ while (ReadLine(stdin) is { } line)
     foreach (var s in spans)
     {
         output.Append($"{s.Line} {s.Start} {s.End} {(int)s.Kind}\n");
+    }
+    Write(output.ToString());
+
+    List<Problem> problems;
+    try
+    {
+        problems = projects.IsLoose(document) ? [] : Diagnose(document, text);
+    }
+    catch (Exception e)
+    {
+        Status($"C#: {e.Message}");
+        problems = [];
+    }
+
+    output.Clear();
+    output.Append($"diagnostics {key} {version} {problems.Count}\n");
+    foreach (var p in problems)
+    {
+        output.Append($"{p.Line} {p.Start} {p.End} {p.Severity} {p.Message.ReplaceLineEndings(" ")}\n");
     }
     Write(output.ToString());
 }
@@ -165,7 +192,69 @@ static List<Span> Classify(Document document, string text)
     return spans;
 }
 
+static List<Problem> Diagnose(Document document, string text)
+{
+    var source = document.GetTextAsync().GetAwaiter().GetResult();
+    var model = document.GetSemanticModelAsync().GetAwaiter().GetResult();
+    var problems = new List<Problem>();
+    if (model is null)
+    {
+        return problems;
+    }
+
+    foreach (var d in model.GetDiagnostics())
+    {
+        if (d.IsSuppressed || d.Severity < DiagnosticSeverity.Warning || !d.Location.IsInSource)
+        {
+            continue;
+        }
+
+        var severity = d.Severity == DiagnosticSeverity.Error ? 2 : 1;
+        var message = $"{d.Id}: {d.GetMessage()}";
+        var span = d.Location.SourceSpan;
+
+        var first = source.Lines.GetLineFromPosition(span.Start).LineNumber;
+        var last = source.Lines.GetLineFromPosition(span.End).LineNumber;
+        for (var y = first; y <= last; y++)
+        {
+            var line = source.Lines[y];
+            var beg = Math.Max(span.Start, line.Start);
+            var end = Math.Min(span.End, line.End);
+
+            // Something that's missing has no extent, e.g. a `;`. Mark the character at that
+            // position then, or the one before it if that's where the line ends.
+            if (beg >= end)
+            {
+                if (y != first || line.Start == line.End)
+                {
+                    continue;
+                }
+                beg = Math.Min(beg, line.End - 1);
+                end = beg + 1;
+                // Don't split surrogate pairs.
+                if (char.IsLowSurrogate(text[beg]) && beg > line.Start)
+                {
+                    beg--;
+                }
+                if (end < line.End && char.IsHighSurrogate(text[end - 1]))
+                {
+                    end++;
+                }
+            }
+
+            var prefix = Encoding.UTF8.GetByteCount(text.AsSpan(line.Start, beg - line.Start));
+            var length = Encoding.UTF8.GetByteCount(text.AsSpan(beg, end - beg));
+            problems.Add(new Problem(y, prefix, prefix + length, severity, message));
+        }
+    }
+
+    problems.Sort((a, b) => a.Line != b.Line ? a.Line.CompareTo(b.Line) : a.Start.CompareTo(b.Start));
+    return problems;
+}
+
 readonly record struct Span(int Line, int Start, int End, Kind Kind);
+
+readonly record struct Problem(int Line, int Start, int End, int Severity, string Message);
 
 // NOTE: These values are part of the protocol. The editor has the same list.
 enum Kind
@@ -250,6 +339,9 @@ sealed class Projects(Action<string> status)
     private AdhocWorkspace? _looseWorkspace;
     private Solution? _looseSolution;
     private ProjectId? _looseProject;
+
+    /// Whether the document belongs to no project, and so knows nothing but itself.
+    public bool IsLoose(Document document) => document.Project.Id == _looseProject;
 
     public Document GetDocument(string path, string text)
     {

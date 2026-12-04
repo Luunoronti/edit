@@ -165,6 +165,17 @@ pub fn draw_statusbar(ctx: &mut Context, state: &mut State) {
             ),
         );
 
+        // Errors and warnings reported by the language helper: How many there are,
+        // and what the one at the cursor (or on its line) is about.
+        let (errors, warnings) = tb.diagnostic_counts();
+        if errors != 0 || warnings != 0 {
+            ctx.label("diagnostic-counts", &arena_format!(ctx.arena(), "E:{errors} W:{warnings}"));
+        }
+        if let Some(diagnostic) = tb.diagnostic_at_cursor() {
+            ctx.label("diagnostic", &diagnostic.message);
+            ctx.attr_overflow(Overflow::TruncateTail);
+        }
+
         if !state.language_helper_status.is_empty() {
             ctx.label("language-helper", &state.language_helper_status);
             ctx.attr_overflow(Overflow::TruncateTail);

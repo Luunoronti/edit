@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::{env, thread};
 
-use edit::buffer::{SemanticKind, SemanticSpan};
+use edit::buffer::{Diagnostic, DiagnosticSeverity, SemanticKind, SemanticSpan};
 use edit::helpers::CoordType;
 
 use crate::settings::Settings;
@@ -42,7 +42,18 @@ pub enum Update {
 
 enum Message {
     Status(String),
-    Result { key: usize, version: u64, spans: Vec<(CoordType, SemanticSpan)> },
+    Result {
+        key: usize,
+        version: u64,
+        spans: Vec<(CoordType, SemanticSpan)>,
+    },
+    /// Always follows a `Result` and concludes the answer to a request.
+    Diagnostics {
+        key: usize,
+        version: u64,
+        diagnostics: Vec<(CoordType, Diagnostic)>,
+    },
+    /// The helper couldn't answer the request.
     Failed,
 }
 
@@ -164,6 +175,34 @@ fn read_messages(mut reader: impl BufRead, messages: Sender<Message>) -> Option<
             }
 
             Message::Result { key, version, spans }
+        } else if let Some(args) = text.strip_prefix("diagnostics ") {
+            let mut args = args.split(' ');
+            let key = args.next()?.parse().ok()?;
+            let version = args.next()?.parse().ok()?;
+            let count: usize = args.next()?.parse().ok()?;
+
+            let mut diagnostics = Vec::with_capacity(count);
+            for _ in 0..count {
+                line.clear();
+                if reader.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+
+                // The message is the rest of the line and may contain spaces.
+                let mut fields = line.trim_end_matches(['\r', '\n']).splitn(5, ' ');
+                let y = fields.next()?.parse().ok()?;
+                let start = fields.next()?.parse().ok()?;
+                let end = fields.next()?.parse().ok()?;
+                let severity = match fields.next()? {
+                    "2" => DiagnosticSeverity::Error,
+                    _ => DiagnosticSeverity::Warning,
+                };
+                let message = fields.next().unwrap_or("").to_string();
+
+                diagnostics.push((y, Diagnostic { start, end, severity, message }));
+            }
+
+            Message::Diagnostics { key, version, diagnostics }
         } else {
             continue;
         };
@@ -192,9 +231,19 @@ pub fn update(state: &mut State) -> Update {
                     update = Update::Changed;
                 }
                 Ok(Message::Failed) => helper.in_flight = false,
-                Ok(Message::Result { key, version, spans }) => {
+                Ok(Message::Diagnostics { key, version, diagnostics }) => {
                     helper.in_flight = false;
 
+                    let doc =
+                        state.documents.iter().find(|doc| Rc::as_ptr(&doc.buffer) as usize == key);
+                    if let Some(doc) = doc
+                        && doc.buffer.borrow_mut().set_diagnostics(version, &diagnostics)
+                    {
+                        update = Update::Changed;
+                    }
+                }
+                Ok(Message::Result { key, version, spans }) => {
+                    // The request is only done once the diagnostics have arrived as well.
                     let doc =
                         state.documents.iter().find(|doc| Rc::as_ptr(&doc.buffer) as usize == key);
                     if let Some(doc) = doc
@@ -282,12 +331,41 @@ mod tests {
                      result 42 7 3\n0 0 5 1\n0 6 9 8\n2 4 8 200\n\
                      garbage\n\
                      failed 42 8\n\
-                     status\n";
+                     status\n\
+                     diagnostics 42 7 2\n3 4 9 2 CS0103: The name 'x' does not exist\n5 0 1 1 CS0219\n";
         let (tx, rx) = mpsc::channel();
         assert!(read_messages(input.as_bytes(), tx).is_none());
 
         let messages: Vec<Message> = rx.try_iter().collect();
-        assert_eq!(messages.len(), 4);
+        assert_eq!(messages.len(), 5);
+
+        let Message::Diagnostics { key, version, diagnostics } = &messages[4] else {
+            panic!("expected diagnostics");
+        };
+        assert_eq!((*key, *version), (42, 7));
+        assert_eq!(
+            diagnostics,
+            &[
+                (
+                    3,
+                    Diagnostic {
+                        start: 4,
+                        end: 9,
+                        severity: DiagnosticSeverity::Error,
+                        message: "CS0103: The name 'x' does not exist".to_string(),
+                    }
+                ),
+                (
+                    5,
+                    Diagnostic {
+                        start: 0,
+                        end: 1,
+                        severity: DiagnosticSeverity::Warning,
+                        message: "CS0219".to_string(),
+                    }
+                ),
+            ]
+        );
 
         assert!(matches!(&messages[0], Message::Status(s) if s == "C#: loading x.csproj…"));
         let Message::Result { key, version, spans } = &messages[1] else {
@@ -337,20 +415,49 @@ mod tests {
             state.language_helper_status
         );
 
+        // The diagnostics follow the highlights. This file has none.
+        while update(&mut state) != Update::Idle {
+            assert!(start.elapsed().as_secs() < 120, "timed out waiting for the diagnostics");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let doc = state.documents.active().unwrap();
+        assert_eq!(doc.buffer.borrow().diagnostic_counts(), (0, 0));
+
         // Once it's answered, there's nothing left to do until the document changes...
         assert!(update(&mut state) == Update::Idle);
 
         // ...which results in another request, and eventually in another answer.
+        // This time with an error and a warning in it.
         let doc = state.documents.active().unwrap();
-        doc.buffer.borrow_mut().write_raw(b"// hello\n");
+        let y = {
+            let mut tb = doc.buffer.borrow_mut();
+            tb.cursor_move_to_logical(edit::helpers::Point::MAX);
+            tb.write_raw(b"\nint unused = 5; var z = undefinedName;\n");
+            tb.cursor_logical_pos().y - 1
+        };
         assert!(update(&mut state) == Update::Waiting);
 
         let start = std::time::Instant::now();
-        while update(&mut state) != Update::Changed {
+        while update(&mut state) != Update::Idle {
             assert!(start.elapsed().as_secs() < 30, "timed out waiting for the second answer");
             thread::sleep(std::time::Duration::from_millis(5));
         }
         eprintln!("second answer after {:?}", start.elapsed());
+
+        let doc = state.documents.active().unwrap();
+        let mut tb = doc.buffer.borrow_mut();
+        assert_eq!(tb.diagnostic_counts(), (1, 1));
+
+        // On the name that doesn't exist, the error about it is what's reported.
+        tb.cursor_move_to_logical(edit::helpers::Point { x: 26, y });
+        let diagnostic = tb.diagnostic_at_cursor().unwrap();
+        assert_eq!(diagnostic.severity, DiagnosticSeverity::Error);
+        assert!(diagnostic.message.starts_with("CS0103"), "{}", diagnostic.message);
+        eprintln!("diagnostic at cursor: {}", diagnostic.message);
+
+        // Lines without diagnostics have nothing to report.
+        tb.cursor_move_to_logical(edit::helpers::Point { x: 0, y: 0 });
+        assert!(tb.diagnostic_at_cursor().is_none());
     }
 
     #[test]
