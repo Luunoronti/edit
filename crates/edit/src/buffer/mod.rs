@@ -2265,29 +2265,36 @@ impl TextBuffer {
                 let end = self.cursor_move_to_offset_internal(beg, next.start);
                 cursor = end;
 
+                // Code is colored like in Visual Studio's "Dark" theme. Those are fixed colors,
+                // unlike the markup kinds below, which follow the terminal's color palette.
+                const fn rgb(rgb: u32) -> Option<StraightRgba> {
+                    Some(StraightRgba::from_rgba(rgb << 8 | 0xff))
+                }
                 let color = match curr.kind {
                     HighlightKind::Other => None,
-                    HighlightKind::Comment => Some(IndexedColor::Green),
-                    HighlightKind::Method => Some(IndexedColor::BrightYellow),
-                    HighlightKind::String => Some(IndexedColor::BrightRed),
-                    HighlightKind::Variable => Some(IndexedColor::BrightCyan),
-                    HighlightKind::ConstantLanguage => Some(IndexedColor::BrightBlue),
-                    HighlightKind::ConstantNumeric => Some(IndexedColor::BrightGreen),
-                    HighlightKind::KeywordControl => Some(IndexedColor::BrightMagenta),
-                    HighlightKind::KeywordOther => Some(IndexedColor::BrightBlue),
-                    HighlightKind::KeywordPreprocessor => Some(IndexedColor::BrightBlue),
+                    HighlightKind::Comment => rgb(0x57a64a),
+                    HighlightKind::Method => rgb(0xdcdcaa),
+                    HighlightKind::String => rgb(0xd69d85),
+                    HighlightKind::Variable => rgb(0x9cdcfe),
+                    // In VS `true`, `false`, `null` and built-in types are plain keywords.
+                    HighlightKind::ConstantLanguage => rgb(0x569cd6),
+                    HighlightKind::ConstantNumeric => rgb(0xb5cea8),
+                    HighlightKind::KeywordControl => rgb(0xd8a0df),
+                    HighlightKind::KeywordOther => rgb(0x569cd6),
+                    HighlightKind::KeywordPreprocessor => rgb(0x9b9b9b),
                     HighlightKind::MarkupBold => None,
-                    HighlightKind::MarkupChanged => Some(IndexedColor::BrightBlue),
-                    HighlightKind::MarkupDeleted => Some(IndexedColor::BrightRed),
-                    HighlightKind::MarkupHeading => Some(IndexedColor::BrightBlue),
-                    HighlightKind::MarkupInserted => Some(IndexedColor::BrightGreen),
+                    HighlightKind::MarkupChanged => Some(fb.indexed(IndexedColor::BrightBlue)),
+                    HighlightKind::MarkupDeleted => Some(fb.indexed(IndexedColor::BrightRed)),
+                    HighlightKind::MarkupHeading => Some(fb.indexed(IndexedColor::BrightBlue)),
+                    HighlightKind::MarkupInserted => Some(fb.indexed(IndexedColor::BrightGreen)),
                     HighlightKind::MarkupItalic => None,
                     HighlightKind::MarkupLink => None,
-                    HighlightKind::MarkupList => Some(IndexedColor::BrightBlue),
+                    HighlightKind::MarkupList => Some(fb.indexed(IndexedColor::BrightBlue)),
                     HighlightKind::MarkupStrikethrough => None,
-                    HighlightKind::MetaHeader => Some(IndexedColor::BrightBlue),
-                    HighlightKind::StorageAnnotation => Some(IndexedColor::Cyan),
-                    HighlightKind::StorageType => Some(IndexedColor::Cyan),
+                    HighlightKind::MetaHeader => Some(fb.indexed(IndexedColor::BrightBlue)),
+                    // Annotations are attributes, which are classes, and thus colored as such.
+                    HighlightKind::StorageAnnotation => rgb(0x4ec9b0),
+                    HighlightKind::StorageType => rgb(0x569cd6),
                 };
                 let attr = match curr.kind {
                     HighlightKind::MarkupBold => Some(Attributes::Bold),
@@ -2355,7 +2362,7 @@ impl TextBuffer {
                     }
 
                     if let Some(color) = color {
-                        fb.blend_fg(rect, fb.indexed(color));
+                        fb.blend_fg(rect, color);
                     }
                     if let Some(attr) = attr {
                         fb.replace_attr(rect, Attributes::All, attr);
