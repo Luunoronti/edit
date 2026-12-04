@@ -8,6 +8,12 @@ pub fn csharp() {
         return;
     }
 
+    // Attributes. They're only recognized at the start of a line, because anywhere else
+    // `[Foo` is much more likely to be an index or an array size, as in `new byte[Count]`.
+    if /\s*\[([A-Z]\w*)/ {
+        yield $1 as storage.annotation;
+    }
+
     until /$/ {
         yield other;
 
@@ -48,8 +54,6 @@ pub fn csharp() {
             double_quote_string();
         } else if /'/ {
             single_quote_string();
-        } else if /\[([A-Z]\w*)/ {
-            yield $1 as storage.annotation;
         } else if /(?:break|case|catch|continue|default|do|else|finally|foreach|for|goto|if|return|switch|throw|try|while|yield)\>/ {
             yield keyword.control;
         } else if /class\>/ {
@@ -72,8 +76,8 @@ pub fn csharp() {
             } else if /\s+struct\>/ {
                 yield keyword.other;
                 struct_name();
-            } else if /\s+(\w+)/ {
-                yield $1 as entity.name.class;
+            } else {
+                class_name();
             }
         } else if /new\>/ {
             // `new Foo(...)`, but not `new int[...]`, `new()`, `new[] {...}` or `new {...}`.
@@ -106,6 +110,47 @@ pub fn csharp() {
             } else {
                 yield constant.numeric;
             }
+        } else if /\.(\w+)\s*\(/ {
+            // Member access. Handling it here keeps the members away from the guesses below,
+            // which only apply to the first identifier of an expression such as `A.B.C()`.
+            yield $1 as method;
+        } else if /\.(\w+)<[\w, .?\[\]]*>\s*\(/ {
+            yield $1 as method;
+        } else if /\.\w+/ {
+        } else if /[A-Z]\w*\s+(and|as|ascending|by|descending|equals|from|group|in|into|is|join|let|not|on|or|orderby|select|switch|when|where|with)\>/ {
+            // `Count is 0`, `Kind switch { ... }`: Two words in a row, but not a declaration.
+            yield $1 as keyword.other;
+        } else if /([A-Z]\w*)<[\w, .?\[\]]*>\s*\(/ {
+            // The remaining rules guess what a capitalized identifier is from what follows it.
+            // Visual Studio knows that for sure, we don't, so these can be wrong.
+            //
+            // `Create<T>(...)`: A generic method.
+            yield $1 as method;
+        } else if /([A-Z]\w*)</ {
+            // `List<int>`: A generic type. Comparisons are assumed to have spaces around `<`.
+            yield $1 as entity.name.class;
+        } else if /([A-Z]\w*)\.(\w+)\s*\(/ {
+            // `Console.WriteLine(...)`: A static method call on a type.
+            // It's just as well a method call on a property, but that's less common.
+            yield $1 as entity.name.class;
+            yield other;
+            yield $2 as method;
+        } else if /([A-Z]\w*)\.(\w+)<[\w, .?\[\]]*>\s*\(/ {
+            yield $1 as entity.name.class;
+            yield other;
+            yield $2 as method;
+        } else if /([A-Z]\w*)[?\[\]]*\s+(\w+)\s*\(/ {
+            // `Foo Create(...)`: A method declaration with its return type.
+            yield $1 as entity.name.class;
+            yield other;
+            yield $2 as method;
+        } else if /([A-Z]\w*)[?\[\]]*\s+(\w+)<[\w, .?\[\]]*>\s*\(/ {
+            yield $1 as entity.name.class;
+            yield other;
+            yield $2 as method;
+        } else if /([A-Z]\w*)[?\[\]]*\s+\w+/ {
+            // `Foo foo`, `Foo? foo`, `Foo[] foos`: The declaration of a variable, parameter, etc.
+            yield $1 as entity.name.class;
         } else if /(\w+)\s*\(/ {
             yield $1 as method;
         } else if /\w+/ {
