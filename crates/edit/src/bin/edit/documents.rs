@@ -178,6 +178,26 @@ impl DocumentManager {
         true
     }
 
+    /// Switches to the next document, cycling through all of them.
+    ///
+    /// The list is ordered by recency, with the active document at the end.
+    /// Treating it as a ring makes repeated calls visit every document once.
+    pub fn activate_next(&mut self) {
+        if self.list.len() > 1 {
+            let doc = self.list.remove(0);
+            self.list.push(doc);
+        }
+    }
+
+    /// The reverse of [`DocumentManager::activate_next`].
+    pub fn activate_previous(&mut self) {
+        if self.list.len() > 1
+            && let Some(doc) = self.list.pop()
+        {
+            self.list.insert(0, doc);
+        }
+    }
+
     pub fn remove_active(&mut self) {
         self.list.pop();
     }

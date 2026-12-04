@@ -421,6 +421,10 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
         {
             state.wants_search.kind = StateSearchKind::Replace;
             state.wants_search.focus = true;
+        } else if key == vk::F6 {
+            state.documents.activate_next();
+        } else if key == kbmod::SHIFT | vk::F6 {
+            state.documents.activate_previous();
         } else if key == vk::F3 {
             search_execute(ctx, state, SearchAction::Search);
         } else {
