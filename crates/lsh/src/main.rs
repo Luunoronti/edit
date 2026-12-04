@@ -133,10 +133,13 @@ fn run_render(
         let color = match hk.identifier.as_str() {
             "other" => "",
 
-            "comment" => "\x1b[32m",  // Green
-            "method" => "\x1b[93m",   // Bright Yellow
-            "string" => "\x1b[91m",   // Bright Red
-            "variable" => "\x1b[96m", // Bright Cyan
+            "comment" => "\x1b[32m",               // Green
+            "entity.name.class" => "\x1b[36m",     // Cyan
+            "entity.name.interface" => "\x1b[36m", // Cyan
+            "entity.name.struct" => "\x1b[36m",    // Cyan
+            "method" => "\x1b[93m",                // Bright Yellow
+            "string" => "\x1b[91m",                // Bright Red
+            "variable" => "\x1b[96m",              // Bright Cyan
 
             "constant.language" => "\x1b[94m",    // Bright Blue
             "constant.numeric" => "\x1b[92m",     // Bright Green

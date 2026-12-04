@@ -2273,6 +2273,9 @@ impl TextBuffer {
                 let color = match curr.kind {
                     HighlightKind::Other => None,
                     HighlightKind::Comment => rgb(0x57a64a),
+                    HighlightKind::EntityNameClass => rgb(0x4ec9b0),
+                    HighlightKind::EntityNameInterface => rgb(0xb8d7a3),
+                    HighlightKind::EntityNameStruct => rgb(0x86c691),
                     HighlightKind::Method => rgb(0xdcdcaa),
                     HighlightKind::String => rgb(0xd69d85),
                     HighlightKind::Variable => rgb(0x9cdcfe),

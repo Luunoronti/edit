@@ -52,6 +52,48 @@ pub fn csharp() {
             yield $1 as storage.annotation;
         } else if /(?:break|case|catch|continue|default|do|else|finally|foreach|for|goto|if|return|switch|throw|try|while|yield)\>/ {
             yield keyword.control;
+        } else if /class\>/ {
+            yield keyword.other;
+            class_name();
+        } else if /struct\>/ {
+            yield keyword.other;
+            struct_name();
+        } else if /(?:interface|enum)\>/ {
+            yield keyword.other;
+            if /\s+(\w+)/ {
+                yield $1 as entity.name.interface;
+            }
+        } else if /record\>/ {
+            // `record Foo`, `record class Foo` and `record struct Foo`
+            yield keyword.other;
+            if /\s+class\>/ {
+                yield keyword.other;
+                class_name();
+            } else if /\s+struct\>/ {
+                yield keyword.other;
+                struct_name();
+            } else if /\s+(\w+)/ {
+                yield $1 as entity.name.class;
+            }
+        } else if /new\>/ {
+            // `new Foo(...)`, but not `new int[...]`, `new()`, `new[] {...}` or `new {...}`.
+            // We can't know what kind of type it is, but most of the time it's a class.
+            yield keyword.other;
+            if /\s+(?:bool|byte|char|decimal|double|float|int|long|nint|nuint|object|sbyte|short|string|uint|ulong|ushort)\>/ {
+                yield storage.type;
+            } else if /\s+/ {
+                // Skip namespaces: In `new System.Text.StringBuilder()` only the last part is the type.
+                loop {
+                    if /\w+\./ {
+                    } else {
+                        break;
+                    }
+                }
+                yield other;
+                if /\w+/ {
+                    yield entity.name.class;
+                }
+            }
         } else if /(?:abstract|and|async|as|await|base|checked|class|const|delegate|dynamic|enum|event|explicit|extern|file|fixed|from|get|global|group|implicit|init|interface|internal|into|in|is|join|let|lock|nameof|namespace|new|notnull|not|operator|orderby|or|out|override|params|partial|private|protected|public|readonly|record|ref|required|scoped|sealed|select|set|sizeof|stackalloc|static|struct|this|typeof|unchecked|unmanaged|unsafe|using|var|virtual|volatile|when|where|with)\>/ {
             yield keyword.other;
         } else if /(?:true|false|null)\>/ {
@@ -71,5 +113,19 @@ pub fn csharp() {
         }
 
         yield other;
+    }
+}
+
+// The name of a type following a keyword such as `class`.
+// It's a syntactic guess: Visual Studio knows what an identifier refers to, we don't.
+fn class_name() {
+    if /\s+(\w+)/ {
+        yield $1 as entity.name.class;
+    }
+}
+
+fn struct_name() {
+    if /\s+(\w+)/ {
+        yield $1 as entity.name.struct;
     }
 }
