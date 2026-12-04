@@ -6,6 +6,7 @@ use edit::helpers::*;
 use edit::input::{kbmod, vk};
 use edit::tui::*;
 
+use crate::chords::*;
 use crate::localization::*;
 use crate::settings::Settings;
 use crate::state::*;
@@ -118,7 +119,11 @@ fn draw_menu_edit(ctx: &mut Context, state: &mut State) {
         tb.select_all();
         ctx.needs_rerender();
     }
-    if ctx.menubar_menu_button(loc(LocId::EditFormatDocument), 'D', vk::F8) {
+    if ctx.menubar_menu_button_chord(
+        loc(LocId::EditFormatDocument),
+        'D',
+        &chord_keys(ChordAction::FormatDocument),
+    ) {
         state.wants_format = true;
     }
     ctx.menubar_menu_end();

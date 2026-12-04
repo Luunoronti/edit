@@ -165,6 +165,14 @@ pub fn draw_statusbar(ctx: &mut Context, state: &mut State) {
             ),
         );
 
+        // Tell the user that we're waiting for the second key of a chord.
+        if let Some(prefix) = state.chord_prefix {
+            ctx.label(
+                "chord",
+                &arena_format!(ctx.arena(), "{} …", crate::chords::chord_prefix_label(prefix)),
+            );
+        }
+
         #[cfg(feature = "debug-latency")]
         ctx.label(
             "stats",

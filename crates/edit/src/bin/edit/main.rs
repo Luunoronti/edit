@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod apperr;
+mod chords;
 mod documents;
 mod draw_editor;
 mod draw_filepicker;
@@ -33,6 +34,7 @@ use edit::{base64, path, sys, unicode};
 use localization::*;
 use state::*;
 
+use crate::chords::*;
 use crate::settings::Settings;
 
 #[cfg(target_pointer_width = "32")]
@@ -352,6 +354,9 @@ fn print_version() {
 fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     let ctx = &mut tui.create_context(input);
 
+    // The second key of a chord must not reach anything else, such as the text area.
+    draw_handle_chord(ctx, state);
+
     draw_menubar(ctx, state);
     draw_editor(ctx, state);
     draw_statusbar(ctx, state);
@@ -431,6 +436,8 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
             state.wants_search.focus = true;
         } else if key == vk::F8 {
             state.wants_format = true;
+        } else if is_chord_prefix(key) {
+            state.chord_prefix = Some(key);
         } else if key == vk::F6 {
             state.documents.activate_next();
         } else if key == kbmod::SHIFT | vk::F6 {
@@ -445,6 +452,28 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
         ctx.needs_rerender();
         ctx.set_input_consumed();
     }
+}
+
+/// If the first key of a chord was pressed, this consumes the next input as its second key.
+/// Like in Visual Studio, anything that doesn't complete a chord cancels it and is swallowed.
+fn draw_handle_chord(ctx: &mut Context, state: &mut State) {
+    let Some(prefix) = state.chord_prefix else {
+        return;
+    };
+
+    if let Some(key) = ctx.keyboard_input() {
+        match chord_action(prefix, key) {
+            Some(ChordAction::FormatDocument) => state.wants_format = true,
+            None => {}
+        }
+    } else if !ctx.has_text_input() {
+        // Mouse input, a resize, etc.: Keep waiting.
+        return;
+    }
+
+    state.chord_prefix = None;
+    ctx.set_input_consumed();
+    ctx.needs_rerender();
 }
 
 fn draw_handle_wants_exit(_ctx: &mut Context, state: &mut State) {

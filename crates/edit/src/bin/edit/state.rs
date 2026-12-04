@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use edit::framebuffer::IndexedColor;
 use edit::helpers::*;
+use edit::input::InputKey;
 use edit::oklab::StraightRgba;
 use edit::tui::*;
 use edit::{buffer, icu};
@@ -174,6 +175,8 @@ pub struct State {
 
     pub wants_save: bool,
     pub wants_format: bool,
+    // The first key of a chord (e.g. Ctrl+K), while we wait for the second one (e.g. Ctrl+D).
+    pub chord_prefix: Option<InputKey>,
     pub wants_statusbar_focus: bool,
     pub wants_indentation_picker: bool,
     pub wants_go_to_file: bool,
@@ -233,6 +236,7 @@ impl State {
 
             wants_save: false,
             wants_format: false,
+            chord_prefix: None,
             wants_statusbar_focus: false,
             wants_encoding_change: StateEncodingChange::None,
             wants_indentation_picker: false,

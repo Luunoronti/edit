@@ -1761,6 +1761,11 @@ impl<'a> Context<'a, '_> {
         if self.input_consumed { None } else { self.input_keyboard }
     }
 
+    /// Returns whether the user typed text that hasn't been consumed yet.
+    pub fn has_text_input(&self) -> bool {
+        !self.input_consumed && self.input_text.is_some()
+    }
+
     #[inline]
     pub fn set_input_consumed(&mut self) {
         debug_assert!(!self.input_consumed);
@@ -3339,6 +3344,28 @@ impl<'a> Context<'a, '_> {
         shortcut: InputKey,
         checked: bool,
     ) -> bool {
+        self.menubar_menu_item(text, accelerator, &[shortcut], checked)
+    }
+
+    /// Appends a button to the current menu, whose shortcut is a chord:
+    /// A sequence of keys, such as Ctrl+K followed by Ctrl+D.
+    /// Returns true if the button was activated.
+    pub fn menubar_menu_button_chord(
+        &mut self,
+        text: &str,
+        accelerator: char,
+        chord: &[InputKey],
+    ) -> bool {
+        self.menubar_menu_item(text, accelerator, chord, false)
+    }
+
+    fn menubar_menu_item(
+        &mut self,
+        text: &str,
+        accelerator: char,
+        shortcut: &[InputKey],
+        checked: bool,
+    ) -> bool {
         self.table_next_row();
         self.attr_focusable();
 
@@ -3468,10 +3495,21 @@ impl<'a> Context<'a, '_> {
         self.styled_label_end();
     }
 
-    fn menubar_shortcut(&mut self, shortcut: InputKey) {
-        let shortcut_letter = shortcut.value() as u8 as char;
-        if shortcut_letter.is_ascii_uppercase() {
-            let mut shortcut_text = BString::empty();
+    /// Shows the keys of a shortcut, or of a chord if there are multiple, separated by commas.
+    fn menubar_shortcut(&mut self, shortcut: &[InputKey]) {
+        let mut shortcut_text = BString::empty();
+
+        for &shortcut in shortcut {
+            let shortcut_letter = shortcut.value() as u8 as char;
+            if !shortcut_letter.is_ascii_uppercase() {
+                // We only know how to show letters. If there are others, we show nothing.
+                shortcut_text.clear();
+                break;
+            }
+
+            if !shortcut_text.is_empty() {
+                shortcut_text.push_str(self.arena(), ", ");
+            }
             if shortcut.modifiers_contains(kbmod::CTRL) {
                 shortcut_text.push_str(self.arena(), self.tui.modifier_translations.ctrl);
                 shortcut_text.push(self.arena(), '+');
@@ -3485,7 +3523,9 @@ impl<'a> Context<'a, '_> {
                 shortcut_text.push(self.arena(), '+');
             }
             shortcut_text.push(self.arena(), shortcut_letter);
+        }
 
+        if !shortcut_text.is_empty() {
             self.label("shortcut", &shortcut_text);
         } else {
             self.block_begin("shortcut");
