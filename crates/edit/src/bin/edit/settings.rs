@@ -13,6 +13,9 @@ pub struct Settings {
     pub file_associations: Vec<(String, &'static Language)>,
     /// Whether newly opened documents start with virtual space enabled.
     pub virtual_space: bool,
+    /// Use the terminal's default (and possibly transparent) background,
+    /// even if the terminal didn't tell us what its colors are.
+    pub transparent_background: bool,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -33,6 +36,7 @@ impl Settings {
             path: PathBuf::new(),
             file_associations: Vec::new(),
             virtual_space: false,
+            transparent_background: false,
         }
     }
 
@@ -92,6 +96,13 @@ impl Settings {
                 return Err(apperr::Error::SettingsInvalid("editor.virtualSpace"));
             };
             self.virtual_space = enabled;
+        }
+
+        if let Some(value) = root.get("editor.transparentBackground") {
+            let Some(enabled) = value.as_bool() else {
+                return Err(apperr::Error::SettingsInvalid("editor.transparentBackground"));
+            };
+            self.transparent_background = enabled;
         }
 
         Ok(())

@@ -618,7 +618,7 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
     let mut done = false;
     let mut osc_buffer = String::new();
     let mut indexed_colors = framebuffer::DEFAULT_THEME;
-    let mut color_responses = 0;
+    let mut color_known = [false; framebuffer::INDEXED_COLORS_COUNT];
     let mut ambiguous_width = 1;
 
     while !done {
@@ -656,16 +656,16 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
 
                     let mut splits = data.split_terminator(';');
 
-                    let color = match splits.next().unwrap_or("") {
+                    let color_idx = match splits.next().unwrap_or("") {
                         // The response is `4;<color>;rgb:<r>/<g>/<b>`.
                         "4" => match splits.next().unwrap_or("").parse::<usize>() {
-                            Ok(val) if val < 16 => &mut indexed_colors[val],
+                            Ok(val) if val < 16 => val,
                             _ => continue,
                         },
                         // The response is `10;rgb:<r>/<g>/<b>`.
-                        "10" => &mut indexed_colors[IndexedColor::Foreground as usize],
+                        "10" => IndexedColor::Foreground as usize,
                         // The response is `11;rgb:<r>/<g>/<b>`.
-                        "11" => &mut indexed_colors[IndexedColor::Background as usize],
+                        "11" => IndexedColor::Background as usize,
                         _ => continue,
                     };
 
@@ -691,8 +691,8 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
                         }
                     }
 
-                    *color = StraightRgba::from_rgba(rgb << 8 | 0xff);
-                    color_responses += 1;
+                    indexed_colors[color_idx] = StraightRgba::from_rgba(rgb << 8 | 0xff);
+                    color_known[color_idx] = true;
                     osc_buffer.clear();
                 }
                 _ => {}
@@ -707,7 +707,17 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
         state.documents.reflow_all();
     }
 
-    if color_responses == indexed_colors.len() {
+    // Calling `setup_indexed_colors` is what makes us use the terminal's default background
+    // (which may be transparent), instead of painting an opaque one ourselves.
+    //
+    // Not all terminals answer all of the queries. Over SSH into a Windows machine for instance,
+    // the color table queries may get lost. But as long as we know the default foreground and
+    // background colors we know whether we're dealing with a light or dark theme, and so the
+    // remaining colors of the default theme are a reasonable guess. If we know nothing at all,
+    // the user can still tell us to trust the terminal via the settings.
+    let default_colors_known = color_known[IndexedColor::Foreground as usize]
+        && color_known[IndexedColor::Background as usize];
+    if default_colors_known || Settings::borrow().transparent_background {
         tui.setup_indexed_colors(indexed_colors);
     }
 
