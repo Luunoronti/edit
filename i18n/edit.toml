@@ -1030,6 +1030,18 @@ pl = "Kompiluj projekt"
 en = "Run Without Debugging"
 pl = "Uruchom bez debugowania"
 
+[BuildDebug]
+en = "Start Debugging"
+pl = "Rozpocznij debugowanie"
+
+[BuildToggleBreakpoint]
+en = "Toggle Breakpoint"
+pl = "Przełącz pułapkę"
+
+[DebugHint]
+en = "Debugger commands: continue, next, step, finish, print <expression>, backtrace, break <file>:<line>, quit"
+pl = "Polecenia debugera: continue, next, step, finish, print <wyrażenie>, backtrace, break <plik>:<linia>, quit"
+
 [BuildResults]
 en = "Build Results"
 pl = "Wyniki kompilacji"

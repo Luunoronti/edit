@@ -395,6 +395,8 @@ pub struct TextBuffer {
     semantic_lines: Vec<Option<Box<[SemanticSpan]>>>,
     // Errors and warnings found by an external language service, indexed by logical line.
     diagnostic_lines: Vec<Vec<Diagnostic>>,
+    // The logical lines with a breakpoint on them, sorted.
+    breakpoints: Vec<CoordType>,
 
     stats: TextBufferStatistics,
     cursor: Cursor,
@@ -462,6 +464,7 @@ impl TextBuffer {
             content_version: 0,
             semantic_lines: Vec::new(),
             diagnostic_lines: Vec::new(),
+            breakpoints: Vec::new(),
 
             stats: TextBufferStatistics { logical_lines: 1, visual_lines: 1 },
             cursor: Default::default(),
@@ -927,6 +930,20 @@ impl TextBuffer {
             .or_else(|| line.iter().rev().max_by_key(|d| d.severity))
     }
 
+    /// The logical lines that have a breakpoint, in ascending order.
+    pub fn breakpoints(&self) -> &[CoordType] {
+        &self.breakpoints
+    }
+
+    /// Adds a breakpoint to the given logical line, or removes the one that's there.
+    /// Breakpoints stay with their line as the text above them changes.
+    pub fn toggle_breakpoint(&mut self, line: CoordType) {
+        match self.breakpoints.binary_search(&line) {
+            Ok(idx) => _ = self.breakpoints.remove(idx),
+            Err(idx) => self.breakpoints.insert(idx, line),
+        }
+    }
+
     /// Keeps the per-line information of language services in sync with an edit: The lines
     /// `first..=last` have changed and `delta` lines were added (or removed if negative)
     /// after `first`.
@@ -961,6 +978,17 @@ impl TextBuffer {
 
         edited(&mut self.semantic_lines, first, last, delta);
         edited(&mut self.diagnostic_lines, first, last, delta);
+
+        // Breakpoints aren't invalidated by edits, they only move. Those on lines
+        // that were removed end up on the line that the remains were joined with.
+        if delta != 0 && !self.breakpoints.is_empty() {
+            for line in &mut self.breakpoints {
+                if *line > first {
+                    *line = (*line + delta).max(first);
+                }
+            }
+            self.breakpoints.dedup();
+        }
     }
 
     /// Like [`TextBuffer::line_info_edited`] if all we know is where the changes start.
@@ -976,6 +1004,10 @@ impl TextBuffer {
         let total = self.stats.logical_lines.max(0) as usize;
         edited(&mut self.semantic_lines, first, total);
         edited(&mut self.diagnostic_lines, first, total);
+
+        // We don't know how the lines have moved. All we can do is to keep them in range.
+        let last = self.stats.logical_lines - 1;
+        self.breakpoints.retain(|&line| line <= last);
     }
 
     /// Sets a ruler column, e.g. 80.
@@ -1059,6 +1091,7 @@ impl TextBuffer {
         self.content_version += 1;
         self.semantic_lines.clear();
         self.diagnostic_lines.clear();
+        self.breakpoints.clear();
         self.newline_normalization = None;
         self.set_selection(None);
         self.mark_as_clean();
@@ -2219,6 +2252,9 @@ impl TextBuffer {
             Some(TextBufferSelection { beg, end }) => minmax(beg, end),
         };
 
+        // The rows (relative to `destination`) whose line has a breakpoint.
+        let mut breakpoint_rows = Vec::new();
+
         for y in 0..height {
             let scratch = scratch_arena(None);
             let mut line = BVec::empty();
@@ -2255,6 +2291,10 @@ impl TextBuffer {
                         cursor_beg.logical_pos.y + 1,
                         line_number_width
                     );
+
+                    if self.breakpoints.binary_search(&cursor_beg.logical_pos.y).is_ok() {
+                        breakpoint_rows.push(y);
+                    }
                 } else {
                     // Wrapped line? Place " ... | " in the margin.
                     let number_width = (cursor_beg.logical_pos.y + 1).ilog10() as usize + 1;
@@ -2446,6 +2486,18 @@ impl TextBuffer {
                 bottom: destination.bottom,
             };
             fb.blend_fg(margin, StraightRgba::from_rgba(0x7f7f7f7f));
+
+            // Breakpoints are shown as a red line number, like the red dot in an IDE's margin.
+            for y in breakpoint_rows {
+                let rect = Rect {
+                    left: destination.left,
+                    top: destination.top + y,
+                    right: destination.left + line_number_width as CoordType,
+                    bottom: destination.top + y + 1,
+                };
+                fb.blend_bg(rect, StraightRgba::from_rgba(0xc72e2eff));
+                fb.blend_fg(rect, StraightRgba::from_rgba(0xffffffff));
+            }
         }
 
         if self.ruler > 0 {
@@ -4882,6 +4934,44 @@ mod tests {
         assert_eq!(lines(&buf), [Some(u32::MAX), Some(0), Some(u32::MAX)]);
         buf.clear_semantic_highlights();
         assert!(!buf.has_semantic_highlights());
+    }
+
+    // Breakpoints stay with their line, no matter what happens above it.
+    #[test]
+    fn test_breakpoints_follow_edits() {
+        let mut buf = prep_buffer("a\nb\nc\nd\ne");
+        buf.toggle_breakpoint(3);
+        buf.toggle_breakpoint(1);
+        assert_eq!(buf.breakpoints(), [1, 3]);
+        buf.toggle_breakpoint(1);
+        buf.toggle_breakpoint(2);
+        assert_eq!(buf.breakpoints(), [2, 3]);
+
+        // Typing on a line with a breakpoint keeps it.
+        buf.cursor_move_to_logical(Point { x: 1, y: 2 });
+        buf.write_raw(b"x");
+        assert_eq!(buf.breakpoints(), [2, 3]);
+
+        // New lines above move them down. That includes splitting the line before them...
+        buf.cursor_move_to_logical(Point { x: 0, y: 0 });
+        buf.write_raw(b"1\n2\n");
+        assert_eq!(buf.breakpoints(), [4, 5]);
+        // ...but not their own line, of which the first part keeps the breakpoint.
+        buf.cursor_move_to_logical(Point { x: 1, y: 4 });
+        buf.write_raw(b"\n");
+        assert_eq!(buf.breakpoints(), [4, 6]);
+
+        // Removing lines above moves them up.
+        buf.cursor_move_to_logical(Point { x: 0, y: 0 });
+        buf.selection_update_logical(Point { x: 0, y: 2 });
+        buf.write_raw(b"");
+        assert_eq!(buf.breakpoints(), [2, 4]);
+
+        // Removing their line moves them to what it was joined with.
+        buf.cursor_move_to_logical(Point { x: 0, y: 1 });
+        buf.selection_update_logical(Point { x: 0, y: 5 });
+        buf.write_raw(b"");
+        assert_eq!(buf.breakpoints(), [1]);
     }
 
     // Diagnostics follow the text like semantic highlights do, and the one to

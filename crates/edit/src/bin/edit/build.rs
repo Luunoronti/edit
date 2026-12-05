@@ -8,7 +8,7 @@
 //! That part lives in `main.rs`, because it involves the terminal setup. See `run_project`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::{fs, thread};
 
@@ -83,6 +83,102 @@ pub fn prepare_project(state: &mut State) -> apperr::Result<PathBuf> {
     }
 
     Ok(project)
+}
+
+/// Runs the project in the terminal, which must have been handed over to us for that.
+pub fn run_in_terminal(project: &Path) -> Result<ExitStatus, String> {
+    let mut command = Command::new("dotnet");
+    command.arg("run").arg("--project").arg(project);
+    if let Some(dir) = project.parent() {
+        command.current_dir(dir);
+    }
+    command.status().map_err(|err| format!("dotnet: {err}"))
+}
+
+/// The breakpoints of all open documents, as (file name, 1-based line) pairs.
+///
+/// It's just the file name, because that's all the debugger accepts on Windows: It
+/// trips over the colon of a drive letter. It matches files by the end of their path.
+pub fn collect_breakpoints(state: &State) -> Vec<(String, CoordType)> {
+    let mut breakpoints = Vec::new();
+    for doc in state.documents.iter() {
+        if doc.path.is_some() {
+            for &line in doc.buffer.borrow().breakpoints() {
+                breakpoints.push((doc.filename.clone(), line + 1));
+            }
+        }
+    }
+    breakpoints
+}
+
+/// Builds the project and runs it under the debugger (netcoredbg) in the terminal, which
+/// must have been handed over to us for that. The debugger is used via its own command
+/// line: We only tell it where the breakpoints are and to start the program.
+pub fn debug_in_terminal(
+    project: &Path,
+    breakpoints: &[(String, CoordType)],
+) -> Result<ExitStatus, String> {
+    let dir = project.parent().unwrap_or(Path::new("."));
+
+    // The debugger needs the program to exist. This also shows build errors to the user.
+    let status = Command::new("dotnet")
+        .arg("build")
+        .arg(project)
+        .arg("--nologo")
+        .current_dir(dir)
+        .status()
+        .map_err(|err| format!("dotnet: {err}"))?;
+    if !status.success() {
+        return Err(loc(LocId::BuildStatusFailed).to_string());
+    }
+
+    // Ask MSBuild where it has put the program.
+    let output = Command::new("dotnet")
+        .arg("msbuild")
+        .arg(project)
+        .arg("-getProperty:TargetPath")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|err| format!("dotnet: {err}"))?;
+    let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if target.is_empty() {
+        return Err("dotnet msbuild: TargetPath is empty".to_string());
+    }
+
+    edit::sys::write_stdout(&format!("\r\n{}\r\n\r\n", loc(LocId::DebugHint)));
+
+    let mut command = Command::new(find_debugger());
+    command.arg("--interpreter=cli");
+    for (file, line) in breakpoints {
+        command.arg("-ex").arg(format!("break {file}:{line}"));
+    }
+    command.args(["-ex", "run", "--", "dotnet"]).arg(target).current_dir(dir);
+    command.status().map_err(|err| format!("netcoredbg: {err}"))
+}
+
+/// The debugger is expected next to our own executable, either directly
+/// or in a directory of its own, and otherwise in the `PATH`.
+fn find_debugger() -> PathBuf {
+    // Mostly for development: Use a debugger that lives somewhere else.
+    if let Some(path) = std::env::var_os("EDIT_NETCOREDBG") {
+        return PathBuf::from(path);
+    }
+
+    let name = if cfg!(windows) { "netcoredbg.exe" } else { "netcoredbg" };
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for candidate in [dir.join("netcoredbg").join(name), dir.join(name)] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from("netcoredbg")
 }
 
 /// Starts building the project of the active document, unless a build is already running.
@@ -404,6 +500,19 @@ mod tests {
         if results.problems.is_empty() {
             eprintln!("  output: {:?}", results.output_tail);
         }
+    }
+
+    // Runs a real project under the real debugger, with stdin closed so that it quits on its own:
+    //   EDIT_NETCOREDBG=<path to netcoredbg> EDIT_BUILD_TEST_PROJECT=<path to a .csproj>
+    //   cargo test -p edit --bin edit -- --ignored --nocapture test_debug_real < NUL
+    #[test]
+    #[ignore = "needs the .NET SDK, netcoredbg and a project"]
+    fn test_debug_real() {
+        let project = std::env::var_os("EDIT_BUILD_TEST_PROJECT")
+            .expect("EDIT_BUILD_TEST_PROJECT is not set");
+        let breakpoints = [("Program.cs".to_string(), 5)];
+        let status = debug_in_terminal(Path::new(&project), &breakpoints).unwrap();
+        eprintln!("debugger exited with {status}");
     }
 
     #[test]

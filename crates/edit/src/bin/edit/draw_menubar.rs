@@ -168,9 +168,15 @@ fn draw_menu_build(ctx: &mut Context, state: &mut State) {
     if ctx.menubar_menu_button(loc(LocId::BuildProject), 'B', kbmod::CTRL_SHIFT | vk::B) {
         state.wants_build = true;
     }
-    // The shortcut is Ctrl+F5, which the menu can't show.
+    // The shortcuts are F5, Ctrl+F5 and F9, which the menu can't show.
+    if ctx.menubar_menu_button(loc(LocId::BuildDebug), 'D', vk::NULL) {
+        state.wants_debug = true;
+    }
     if ctx.menubar_menu_button(loc(LocId::BuildRun), 'R', vk::NULL) {
         state.wants_run = true;
+    }
+    if ctx.menubar_menu_button(loc(LocId::BuildToggleBreakpoint), 'T', vk::NULL) {
+        state.wants_toggle_breakpoint = true;
     }
     if state.build_results.is_some()
         && ctx.menubar_menu_button(loc(LocId::BuildResults), 'S', vk::NULL)

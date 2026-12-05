@@ -135,9 +135,11 @@ fn run() -> apperr::Result<()> {
             let mut read_timeout = vt_parser.read_timeout().min(tui.read_timeout());
 
             // Running the project needs the terminal, so this is the only place to do it.
-            if state.wants_run {
+            if state.wants_run || state.wants_debug {
+                let debug = state.wants_debug;
                 state.wants_run = false;
-                run_project(&mut tui, &mut state, &mut vt_parser);
+                state.wants_debug = false;
+                run_project(&mut tui, &mut state, &mut vt_parser, debug);
                 // The screen is blank now. Don't wait for input before drawing it again.
                 read_timeout = Duration::ZERO;
             }
@@ -267,12 +269,21 @@ fn run() -> apperr::Result<()> {
     Ok(())
 }
 
-/// Runs the project of the active document with `dotnet run`.
+/// Adds or removes a breakpoint on the line of the cursor.
+fn toggle_breakpoint(state: &mut State) {
+    if let Some(doc) = state.documents.active() {
+        let mut tb = doc.buffer.borrow_mut();
+        let line = tb.cursor_logical_pos().y;
+        tb.toggle_breakpoint(line);
+    }
+}
+
+/// Runs the project of the active document, with `dotnet run` or under the debugger.
 ///
 /// The program needs the terminal, and so we give it up for as long as the program runs:
 /// We leave the alternate screen and restore the terminal modes, wait for the program
 /// to exit and for the user to have a look at its output, and then set everything up again.
-fn run_project(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) {
+fn run_project(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser, debug: bool) {
     let project = match build::prepare_project(state) {
         Ok(project) => project,
         Err(err) => {
@@ -280,22 +291,22 @@ fn run_project(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) {
             return;
         }
     };
+    let breakpoints = build::collect_breakpoints(state);
 
     drop(RestoreModes);
     sys::suspend();
 
-    let mut command = process::Command::new("dotnet");
-    command.arg("run").arg("--project").arg(&project);
-    if let Some(dir) = project.parent() {
-        command.current_dir(dir);
-    }
-
-    let outcome = match command.status() {
+    let outcome = if debug {
+        build::debug_in_terminal(&project, &breakpoints)
+    } else {
+        build::run_in_terminal(&project)
+    };
+    let outcome = match outcome {
         Ok(status) => match status.code() {
             Some(code) => format!("{}: {code}", loc(LocId::RunExitCode)),
             None => status.to_string(),
         },
-        Err(err) => format!("dotnet: {err}"),
+        Err(message) => message,
     };
     sys::write_stdout(&format!("\r\n[{outcome}] {}\r\n", loc(LocId::RunPressEnter)));
 
@@ -467,6 +478,11 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     if state.wants_folder_files {
         draw_go_to_folder_file(ctx, state);
     }
+    if state.wants_toggle_breakpoint {
+        state.wants_toggle_breakpoint = false;
+        toggle_breakpoint(state);
+        ctx.needs_rerender();
+    }
     if state.wants_build {
         state.wants_build = false;
         if let Err(err) = build::start(state) {
@@ -521,6 +537,10 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
             state.wants_build = true;
         } else if key == kbmod::CTRL | vk::F5 {
             state.wants_run = true;
+        } else if key == vk::F5 {
+            state.wants_debug = true;
+        } else if key == vk::F9 {
+            toggle_breakpoint(state);
         } else if key == vk::F8 {
             state.wants_format = true;
         } else if is_chord_prefix(key) {

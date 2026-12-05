@@ -200,6 +200,8 @@ pub struct State {
 
     pub wants_build: bool,
     pub wants_run: bool,
+    pub wants_debug: bool,
+    pub wants_toggle_breakpoint: bool,
     pub wants_build_results: bool,
     pub build_job: Option<BuildJob>,
     pub build_results: Option<BuildResults>,
@@ -272,6 +274,8 @@ impl State {
 
             wants_build: false,
             wants_run: false,
+            wants_debug: false,
+            wants_toggle_breakpoint: false,
             wants_build_results: false,
             build_job: None,
             build_results: None,
