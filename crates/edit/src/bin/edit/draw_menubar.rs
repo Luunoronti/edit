@@ -31,6 +31,9 @@ pub fn draw_menubar(ctx: &mut Context, state: &mut State) {
             if ctx.menubar_menu_begin(loc(LocId::View), 'V') {
                 draw_menu_view(ctx, state);
             }
+            if ctx.menubar_menu_begin(loc(LocId::Build), 'B') {
+                draw_menu_build(ctx, state);
+            }
         }
         if ctx.menubar_menu_begin(loc(LocId::Help), 'H') {
             draw_menu_help(ctx, state);
@@ -158,6 +161,22 @@ fn draw_menu_view(ctx: &mut Context, state: &mut State) {
         }
     }
 
+    ctx.menubar_menu_end();
+}
+
+fn draw_menu_build(ctx: &mut Context, state: &mut State) {
+    if ctx.menubar_menu_button(loc(LocId::BuildProject), 'B', kbmod::CTRL_SHIFT | vk::B) {
+        state.wants_build = true;
+    }
+    // The shortcut is Ctrl+F5, which the menu can't show.
+    if ctx.menubar_menu_button(loc(LocId::BuildRun), 'R', vk::NULL) {
+        state.wants_run = true;
+    }
+    if state.build_results.is_some()
+        && ctx.menubar_menu_button(loc(LocId::BuildResults), 'S', vk::NULL)
+    {
+        state.wants_build_results = true;
+    }
     ctx.menubar_menu_end();
 }
 

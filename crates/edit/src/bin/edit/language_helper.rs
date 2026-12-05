@@ -315,6 +315,16 @@ pub fn update(state: &mut State) -> Update {
 }
 
 impl Update {
+    /// Combines what two sources have to say: A redraw is needed if either
+    /// of them needs one, and otherwise we wait if either of them waits.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Update::Changed, _) | (_, Update::Changed) => Update::Changed,
+            (Update::Waiting, _) | (_, Update::Waiting) => Update::Waiting,
+            _ => Update::Idle,
+        }
+    }
+
     /// `Changed` wins over everything, because it's the only one that asks for a redraw.
     fn max_with(self, other: Self) -> Self {
         if other == Update::Changed { other } else { self }

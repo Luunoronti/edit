@@ -243,6 +243,29 @@ fn termios_setattr(fd: c_int, termios: &libc::termios) -> io::Result<()> {
     }
 }
 
+extern "C" fn sigint_ignore_handler(_: libc::c_int) {}
+
+/// Hands the terminal over to a child process: Undoes [`switch_modes`], so that the child
+/// finds the terminal the way we found it, and makes us ignore Ctrl+C, which is meant for
+/// the child from now on. Call [`resume`] once the child has exited.
+pub fn suspend() {
+    unsafe {
+        // The terminal sends SIGINT to the entire foreground process group, including us.
+        // This uses a handler and not SIG_IGN, because the latter would be inherited by the child.
+        libc::signal(libc::SIGINT, sigint_ignore_handler as *const () as libc::sighandler_t);
+    }
+    drop(Deinit);
+}
+
+/// Takes the terminal back after [`suspend`]. Returns its current size.
+pub fn resume() -> io::Result<Size> {
+    let size = switch_modes();
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+    }
+    size
+}
+
 pub struct Deinit;
 
 impl Drop for Deinit {

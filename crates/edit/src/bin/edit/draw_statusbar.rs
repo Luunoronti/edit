@@ -176,6 +176,11 @@ pub fn draw_statusbar(ctx: &mut Context, state: &mut State) {
             ctx.attr_overflow(Overflow::TruncateTail);
         }
 
+        if !state.build_status.is_empty() {
+            ctx.label("build", &state.build_status);
+            ctx.attr_overflow(Overflow::TruncateTail);
+        }
+
         if !state.language_helper_status.is_empty() {
             ctx.label("language-helper", &state.language_helper_status);
             ctx.attr_overflow(Overflow::TruncateTail);

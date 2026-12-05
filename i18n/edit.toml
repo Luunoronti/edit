@@ -1018,6 +1018,46 @@ zh-hant = "自動換行"
 en = "Go to File in Folder…"
 pl = "Przejdź do pliku w folderze…"
 
+[Build]
+en = "Build"
+pl = "Kompilacja"
+
+[BuildProject]
+en = "Build Project"
+pl = "Kompiluj projekt"
+
+[BuildRun]
+en = "Run Without Debugging"
+pl = "Uruchom bez debugowania"
+
+[BuildResults]
+en = "Build Results"
+pl = "Wyniki kompilacji"
+
+[BuildStatusBuilding]
+en = "Building"
+pl = "Kompilowanie"
+
+[BuildStatusSucceeded]
+en = "Build succeeded"
+pl = "Kompilacja udana"
+
+[BuildStatusFailed]
+en = "Build failed"
+pl = "Kompilacja nieudana"
+
+[ErrorNoProject]
+en = "No project (.csproj) was found for this file"
+pl = "Nie znaleziono projektu (.csproj) dla tego pliku"
+
+[RunExitCode]
+en = "Exit code"
+pl = "Kod wyjścia"
+
+[RunPressEnter]
+en = "Press Enter to return to the editor."
+pl = "Naciśnij Enter, aby wrócić do edytora."
+
 [ViewVirtualSpace]
 en = "Virtual Space"
 pl = "Wirtualna przestrzeń"

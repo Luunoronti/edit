@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod apperr;
+mod build;
 mod chords;
 mod documents;
 mod draw_editor;
@@ -133,11 +134,19 @@ fn run() -> apperr::Result<()> {
             let scratch = scratch_arena(None);
             let mut read_timeout = vt_parser.read_timeout().min(tui.read_timeout());
 
-            // The language helper answers asynchronously, and so we have to poll it.
+            // Running the project needs the terminal, so this is the only place to do it.
+            if state.wants_run {
+                state.wants_run = false;
+                run_project(&mut tui, &mut state, &mut vt_parser);
+                // The screen is blank now. Don't wait for input before drawing it again.
+                read_timeout = Duration::ZERO;
+            }
+
+            // The language helper and the build work asynchronously, and so we have to poll them.
             //
             // If the VT parser asks for a timeout however, it's in the middle of an escape
             // sequence. Coming back any earlier would make it give up on that sequence.
-            let helper = language_helper::update(&mut state);
+            let helper = language_helper::update(&mut state).merge(build::update(&mut state));
             if vt_parser.read_timeout() == Duration::MAX {
                 match helper {
                     language_helper::Update::Idle => {}
@@ -256,6 +265,52 @@ fn run() -> apperr::Result<()> {
     }
 
     Ok(())
+}
+
+/// Runs the project of the active document with `dotnet run`.
+///
+/// The program needs the terminal, and so we give it up for as long as the program runs:
+/// We leave the alternate screen and restore the terminal modes, wait for the program
+/// to exit and for the user to have a look at its output, and then set everything up again.
+fn run_project(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) {
+    let project = match build::prepare_project(state) {
+        Ok(project) => project,
+        Err(err) => {
+            state.add_error(err);
+            return;
+        }
+    };
+
+    drop(RestoreModes);
+    sys::suspend();
+
+    let mut command = process::Command::new("dotnet");
+    command.arg("run").arg("--project").arg(&project);
+    if let Some(dir) = project.parent() {
+        command.current_dir(dir);
+    }
+
+    let outcome = match command.status() {
+        Ok(status) => match status.code() {
+            Some(code) => format!("{}: {code}", loc(LocId::RunExitCode)),
+            None => status.to_string(),
+        },
+        Err(err) => format!("dotnet: {err}"),
+    };
+    sys::write_stdout(&format!("\r\n[{outcome}] {}\r\n", loc(LocId::RunPressEnter)));
+
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+
+    match sys::resume() {
+        Ok(size) => tui.set_size(size),
+        Err(err) => _ = state.add_error(err.into()),
+    }
+    // The guard returned by the initial `setup_terminal` call is still around
+    // and will restore the terminal on exit. This one must not do it right away.
+    std::mem::forget(setup_terminal(tui, state, vt_parser));
+    // The program has written all over what we had drawn.
+    tui.invalidate();
 }
 
 // Returns true if the application should exit early.
@@ -412,6 +467,16 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     if state.wants_folder_files {
         draw_go_to_folder_file(ctx, state);
     }
+    if state.wants_build {
+        state.wants_build = false;
+        if let Err(err) = build::start(state) {
+            error_log_add(ctx, state, err);
+        }
+        ctx.needs_rerender();
+    }
+    if state.wants_build_results {
+        build::draw_build_results(ctx, state);
+    }
     if state.wants_about {
         draw_dialog_about(ctx, state);
     }
@@ -451,6 +516,11 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
         {
             state.wants_search.kind = StateSearchKind::Replace;
             state.wants_search.focus = true;
+        } else if key == kbmod::CTRL_SHIFT | vk::B || key == kbmod::CTRL | vk::B {
+            // Most terminals can't tell Ctrl+Shift+B from Ctrl+B, so both build.
+            state.wants_build = true;
+        } else if key == kbmod::CTRL | vk::F5 {
+            state.wants_run = true;
         } else if key == vk::F8 {
             state.wants_format = true;
         } else if is_chord_prefix(key) {

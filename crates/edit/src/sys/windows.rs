@@ -128,6 +128,9 @@ struct State {
     stdout_mode_old: u32,
     leading_surrogate: u16,
     wants_exit: bool,
+    ctrl_handler_set: bool,
+    // Set while a child process owns the terminal. See `suspend()`.
+    ignore_interrupts: bool,
 }
 
 static mut STATE: State = State {
@@ -140,10 +143,20 @@ static mut STATE: State = State {
     stdout_mode_old: INVALID_CONSOLE_MODE,
     leading_surrogate: 0,
     wants_exit: false,
+    ctrl_handler_set: false,
+    ignore_interrupts: false,
 };
 
-extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
     unsafe {
+        // Ctrl+C and Ctrl+Break are sent to every process of the console. While a child
+        // process owns the terminal they're meant for the child, and not for us.
+        if STATE.ignore_interrupts
+            && matches!(ctrl_type, Console::CTRL_C_EVENT | Console::CTRL_BREAK_EVENT)
+        {
+            return 1;
+        }
+
         STATE.wants_exit = true;
         IO::CancelIoEx(STATE.stdin, null());
     }
@@ -245,7 +258,11 @@ pub fn switch_modes() -> io::Result<Size> {
                 | Console::DISABLE_NEWLINE_AUTO_RETURN,
         ))?;
 
-        check_bool_return(Console::SetConsoleCtrlHandler(Some(console_ctrl_handler), 1))?;
+        // `resume()` gets us here again, but the handler must only be added once.
+        if !STATE.ctrl_handler_set {
+            check_bool_return(Console::SetConsoleCtrlHandler(Some(console_ctrl_handler), 1))?;
+            STATE.ctrl_handler_set = true;
+        }
 
         STATE.stdin_cp_old = Console::GetConsoleCP();
         STATE.stdout_cp_old = Console::GetConsoleOutputCP();
@@ -255,6 +272,21 @@ pub fn switch_modes() -> io::Result<Size> {
 
         get_window_size()
     }
+}
+
+/// Hands the terminal over to a child process: Undoes [`switch_modes`], so that the child
+/// finds the terminal the way we found it, and makes us ignore Ctrl+C, which is meant for
+/// the child from now on. Call [`resume`] once the child has exited.
+pub fn suspend() {
+    unsafe { STATE.ignore_interrupts = true };
+    drop(Deinit);
+}
+
+/// Takes the terminal back after [`suspend`]. Returns its current size.
+pub fn resume() -> io::Result<Size> {
+    let size = switch_modes();
+    unsafe { STATE.ignore_interrupts = false };
+    size
 }
 
 pub struct Deinit;

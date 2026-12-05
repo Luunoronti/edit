@@ -163,6 +163,17 @@ impl Framebuffer {
         }
     }
 
+    /// Makes the next [`Framebuffer::render`] redraw everything. To be used if something
+    /// else has written to the terminal, and so it no longer shows what we think it does.
+    pub fn invalidate(&mut self) {
+        let front = &mut self.buffers[self.frame_counter & 1];
+        if !front.text.size.is_empty() {
+            // The same trick as in `flip()`: No real frame has such a foreground color.
+            front.fg_bitmap.fill(StraightRgba::from_rgba(0x01000000));
+            front.cursor = Cursor::new_invalid();
+        }
+    }
+
     /// Begins a new frame with the given `size`.
     pub fn flip(&mut self, size: Size) {
         if size.is_empty() {

@@ -485,6 +485,12 @@ impl Tui {
         self.size = size;
     }
 
+    /// Makes the next [`Tui::render`] redraw the entire screen.
+    /// See [`Framebuffer::invalidate`].
+    pub fn invalidate(&mut self) {
+        self.framebuffer.invalidate();
+    }
+
     /// Returns an indexed color from the framebuffer.
     #[inline]
     pub fn indexed(&self, index: IndexedColor) -> StraightRgba {

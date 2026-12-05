@@ -14,6 +14,7 @@ use edit::tui::*;
 use edit::{buffer, icu};
 
 use crate::apperr;
+use crate::build::{BuildJob, BuildResults};
 use crate::documents::DocumentManager;
 use crate::language_helper::LanguageHelper;
 use crate::localization::*;
@@ -197,6 +198,14 @@ pub struct State {
     pub goto_target: String,
     pub goto_invalid: bool,
 
+    pub wants_build: bool,
+    pub wants_run: bool,
+    pub wants_build_results: bool,
+    pub build_job: Option<BuildJob>,
+    pub build_results: Option<BuildResults>,
+    // What the build is up to or how it ended. Shown in the status bar.
+    pub build_status: String,
+
     pub language_helper: Option<LanguageHelper>,
     // Set if the helper couldn't be started or died, so that we don't keep trying.
     pub language_helper_unavailable: bool,
@@ -260,6 +269,13 @@ impl State {
             wants_goto: false,
             goto_target: Default::default(),
             goto_invalid: false,
+
+            wants_build: false,
+            wants_run: false,
+            wants_build_results: false,
+            build_job: None,
+            build_results: None,
+            build_status: String::new(),
 
             language_helper: None,
             language_helper_unavailable: false,
